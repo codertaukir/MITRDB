@@ -235,7 +235,7 @@ fn test_select_order_by_limit_and_explain_index_selection() {
     assert!(matches!(plan_before_idx, PhysicalPlan::SeqScan { .. }));
 
     catalog
-        .create_index("idx_users_email", "users", "email", true)
+        .create_index("idx_users_email", "users", "email", true, None)
         .unwrap();
 
     let plan_after_idx = engine

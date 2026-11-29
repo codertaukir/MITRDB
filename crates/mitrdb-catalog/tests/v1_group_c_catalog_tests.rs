@@ -66,12 +66,17 @@ fn test_schema_and_index_metadata_serialization_and_corruption() {
         column_name: "owner".to_string(),
         root_page_id: 99,
         unique: true,
+        predicate: None,
     };
     let idx_encoded = idx.serialize();
     let idx_decoded = IndexMetadata::deserialize(&idx_encoded).unwrap();
     assert_eq!(idx_decoded, idx);
 
     for cut in 0..idx_encoded.len() {
+        // cut == len-1 is the old-format prefix (no predicate flag) - valid for backward compat, decodes as predicate None.
+        if cut + 1 == idx_encoded.len() {
+            continue;
+        }
         assert!(matches!(
             IndexMetadata::deserialize(&idx_encoded[..cut]),
             Err(Error::PageCorrupted(_))
@@ -112,7 +117,9 @@ fn test_catalog_root_splits_and_uncheckpointed_wal_recovery() {
             catalog.create_table(&tname, cols).unwrap();
             let iname = format!("idx_entity_number_{:03}", i);
             let cname = format!("col_text_attribute_{:03}", i);
-            catalog.create_index(&iname, &tname, &cname, true).unwrap();
+            catalog
+                .create_index(&iname, &tname, &cname, true, None)
+                .unwrap();
         }
 
         let records = wal.read_all_records().unwrap();
@@ -195,7 +202,7 @@ fn test_table_and_index_root_resolution_after_split_and_sync() {
             )
             .unwrap();
         let iid = catalog
-            .create_index("idx_items_code", "items", "code", true)
+            .create_index("idx_items_code", "items", "code", true, None)
             .unwrap();
 
         let tbl_tree = catalog.table_tree(tid_table).unwrap();
@@ -291,7 +298,9 @@ fn test_catalog_root_collapse_and_drop_index_reclaims_pages() {
             let tname = format!("tbl_{:03}", i);
             catalog.create_table(&tname, cols()).unwrap();
             let iname = format!("idx_{:03}", i);
-            catalog.create_index(&iname, &tname, "email", true).unwrap();
+            catalog
+                .create_index(&iname, &tname, "email", true, None)
+                .unwrap();
         }
 
         let free_before = bpm.free_page_count();
@@ -358,7 +367,7 @@ fn test_populate_index_entries_logged_durability_across_crash_recovery() {
             )
             .unwrap();
         let idx_id = catalog
-            .create_index("idx_events_tag", "events", "tag", true)
+            .create_index("idx_events_tag", "events", "tag", true, None)
             .unwrap();
 
         let mut entries = Vec::new();

@@ -148,6 +148,12 @@ impl TableSchema {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexPredicate {
+    pub column: String,
+    pub is_null: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMetadata {
     pub index_id: u32,
     pub name: String,
@@ -155,6 +161,7 @@ pub struct IndexMetadata {
     pub column_name: String,
     pub root_page_id: PageId,
     pub unique: bool,
+    pub predicate: Option<IndexPredicate>,
 }
 
 impl IndexMetadata {
@@ -170,6 +177,16 @@ impl IndexMetadata {
         let cbytes = self.column_name.as_bytes();
         buf.extend_from_slice(&(cbytes.len() as u16).to_le_bytes());
         buf.extend_from_slice(cbytes);
+        match &self.predicate {
+            None => buf.push(0),
+            Some(pred) => {
+                buf.push(1);
+                let pb = pred.column.as_bytes();
+                buf.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+                buf.extend_from_slice(pb);
+                buf.push(u8::from(pred.is_null));
+            }
+        }
         buf
     }
 
@@ -202,6 +219,43 @@ impl IndexMetadata {
         }
         let column_name = String::from_utf8(buf[pos..pos + clen].to_vec())
             .map_err(|e| Error::PageCorrupted(e.to_string()))?;
+        let pred_pos = pos + clen;
+        let predicate = if pred_pos == buf.len() {
+            None
+        } else {
+            if pred_pos + 1 > buf.len() {
+                return Err(Error::PageCorrupted(
+                    "Truncated IndexMetadata predicate".to_string(),
+                ));
+            }
+            let flag = buf[pred_pos];
+            if flag == 0 {
+                None
+            } else if flag == 1 {
+                let mut q = pred_pos + 1;
+                if q + 2 > buf.len() {
+                    return Err(Error::PageCorrupted(
+                        "Truncated IndexMetadata predicate".to_string(),
+                    ));
+                }
+                let plen = u16::from_le_bytes(buf[q..q + 2].try_into().unwrap()) as usize;
+                q += 2;
+                if q + plen + 1 > buf.len() {
+                    return Err(Error::PageCorrupted(
+                        "Truncated IndexMetadata predicate".to_string(),
+                    ));
+                }
+                let column = String::from_utf8(buf[q..q + plen].to_vec())
+                    .map_err(|e| Error::PageCorrupted(e.to_string()))?;
+                q += plen;
+                let is_null = buf[q] != 0;
+                Some(IndexPredicate { column, is_null })
+            } else {
+                return Err(Error::PageCorrupted(
+                    "Bad IndexMetadata predicate flag".to_string(),
+                ));
+            }
+        };
         Ok(IndexMetadata {
             index_id,
             name,
@@ -209,6 +263,7 @@ impl IndexMetadata {
             column_name,
             root_page_id,
             unique,
+            predicate,
         })
     }
 }
@@ -589,6 +644,7 @@ impl Catalog {
         table_name: &str,
         column_name: &str,
         unique: bool,
+        predicate: Option<IndexPredicate>,
     ) -> Result<u32> {
         let mut state = self.state.write().unwrap();
         let &table_id = state.table_names.get(table_name).ok_or_else(|| {
@@ -603,6 +659,14 @@ impl Catalog {
                 "Column '{}' not found in table '{}'",
                 column_name, table_name
             )));
+        }
+        if let Some(pred) = &predicate {
+            if !schema.columns.iter().any(|c| c.name == pred.column) {
+                return Err(Error::TransactionError(format!(
+                    "Column '{}' not found in table '{}'",
+                    pred.column, table_name
+                )));
+            }
         }
         if state.indexes.values().any(|idx| idx.name == index_name) {
             return Err(Error::TransactionError(format!(
@@ -635,6 +699,7 @@ impl Catalog {
                 column_name: column_name.to_string(),
                 root_page_id,
                 unique,
+                predicate: predicate.clone(),
             };
 
             if let Some(ref cat_tree) = state.catalog_tree {

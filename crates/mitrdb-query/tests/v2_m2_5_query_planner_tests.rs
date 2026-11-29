@@ -54,10 +54,10 @@ fn setup_items_catalog(with_indexes: bool) -> (Arc<Catalog>, QueryEngine) {
 
     if with_indexes {
         catalog
-            .create_index("idx_items_category", "items", "category", false)
+            .create_index("idx_items_category", "items", "category", false, None)
             .unwrap();
         catalog
-            .create_index("idx_items_price", "items", "price", false)
+            .create_index("idx_items_price", "items", "price", false, None)
             .unwrap();
     }
 

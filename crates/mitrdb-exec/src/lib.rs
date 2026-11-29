@@ -17,8 +17,8 @@ use std::sync::Arc;
 use mitrdb_common::{Error, Result, TxnId};
 use mitrdb_query::{
     AggregateFunc, BoundAggregate, BoundFilter, BoundGroupOrderBy, BoundHavingPredicate,
-    BoundPredicate, BoundSelectItem, Catalog, ColumnDef, CompareOp, DataType, JoinProjSource,
-    JoinType, PhysicalPlan, QueryEngine, TableSchema, UpsertValue, Value,
+    BoundPredicate, BoundSelectItem, Catalog, ColumnDef, CompareOp, DataType, IndexPredicate,
+    JoinProjSource, JoinType, PhysicalPlan, QueryEngine, TableSchema, UpsertValue, Value,
 };
 use mitrdb_txn::{IsolationLevel, KeyBound, KeyRange, LockKey, LockMode, TxnManager};
 
@@ -1232,6 +1232,7 @@ impl Executor {
                 column_name,
                 unique,
                 if_not_exists,
+                predicate,
             } => {
                 if if_not_exists && catalog.get_index_by_name(&index_name).is_some() {
                     return Ok(ExecutionResult::Affected(0));
@@ -1244,6 +1245,14 @@ impl Executor {
                     None
                 };
                 if let Some(schema) = schema_opt {
+                    if let Some(pred) = &predicate
+                        && !schema.columns.iter().any(|c| c.name == pred.column)
+                    {
+                        return Err(Error::TransactionError(format!(
+                            "Predicate column '{}' does not exist on table '{}'",
+                            pred.column, table_name
+                        )));
+                    }
                     let mut table_trees = Vec::new();
                     if let Some(table_tree) = catalog.table_tree(schema.table_id) {
                         table_trees.push(table_tree);
@@ -1274,6 +1283,9 @@ impl Executor {
                                 schema.columns.len(),
                                 txn_mgr,
                             )?;
+                            if !Self::predicate_matches(&schema, &tuple, &predicate) {
+                                continue;
+                            }
                             let pk_bytes = tuple[pk_idx].to_key_bytes();
                             let idx_key = Self::ikey(&col_pos, &tuple);
                             let pks = key_map.entry(idx_key).or_default();
@@ -1296,8 +1308,13 @@ impl Executor {
                         }
                     }
                 }
-                let index_id =
-                    catalog.create_index(&index_name, &table_name, &column_name, unique)?;
+                let index_id = catalog.create_index(
+                    &index_name,
+                    &table_name,
+                    &column_name,
+                    unique,
+                    predicate.clone(),
+                )?;
                 if !staged_entries.is_empty()
                     && let Err(e) = catalog.populate_index_entries(index_id, &staged_entries)
                 {
@@ -1726,8 +1743,13 @@ impl Executor {
                             staged_entries.extend(Self::idx_encode_entries(&k, &pks)?);
                         }
 
-                        let index_id =
-                            catalog.create_index(&idx_name, &table_name, &column_name, unique)?;
+                        let index_id = catalog.create_index(
+                            &idx_name,
+                            &table_name,
+                            &column_name,
+                            unique,
+                            None,
+                        )?;
                         if !staged_entries.is_empty() {
                             if let Err(e) =
                                 catalog.populate_index_entries(index_id, &staged_entries)
@@ -3102,6 +3124,19 @@ impl Executor {
         o
     }
 
+    /// Partial index: None = full index (always in), Some = only when WHERE col IS [NOT] NULL holds.
+    fn predicate_matches(
+        schema: &TableSchema,
+        values: &[Value],
+        pred: &Option<IndexPredicate>,
+    ) -> bool {
+        let Some(pred) = pred else { return true };
+        let Some(pos) = schema.columns.iter().position(|c| c.name == pred.column) else {
+            return false;
+        };
+        matches!(values[pos], Value::Null) == pred.is_null
+    }
+
     fn exec_upsert(
         &self,
         catalog: &Catalog,
@@ -3141,6 +3176,9 @@ impl Executor {
         let indexes = catalog.get_table_indexes(schema.table_id);
         let mut idx_writes = Vec::new();
         for idx_meta in &indexes {
+            if !Self::predicate_matches(schema, values, &idx_meta.predicate) {
+                continue;
+            }
             if let Some(col_pos) = Self::idx_cols(schema, &idx_meta.column_name) {
                 if let Some(idx_tree) = catalog.index_tree(idx_meta.index_id) {
                     idx_writes.push((idx_meta.clone(), idx_tree, Self::ikey(&col_pos, values)));
@@ -3273,6 +3311,9 @@ impl Executor {
         let indexes = catalog.get_table_indexes(schema.table_id);
         let mut idx_writes = Vec::new();
         for idx_meta in &indexes {
+            if !Self::predicate_matches(schema, values, &idx_meta.predicate) {
+                continue;
+            }
             if let Some(col_pos) = Self::idx_cols(schema, &idx_meta.column_name)
                 && let Some(idx_tree) = catalog.index_tree(idx_meta.index_id)
             {
@@ -3544,11 +3585,16 @@ impl Executor {
             if new_pk_bytes != old_pk_bytes {
                 lock_targets.push((&tree, new_pk_bytes.clone()));
             }
-            for (_, col_pos, idx_tree) in &idx_trees {
+            for (idx_meta, col_pos, idx_tree) in &idx_trees {
                 let old_idx_key = Self::ikey(col_pos, old_tuple);
                 let new_idx_key = Self::ikey(col_pos, new_tuple);
-                // Index entry is never written when key and pk are unchanged: no lock needed.
-                if new_idx_key == old_idx_key && new_pk_bytes == old_pk_bytes {
+                let old_in = Self::predicate_matches(schema, old_tuple, &idx_meta.predicate);
+                let new_in = Self::predicate_matches(schema, new_tuple, &idx_meta.predicate);
+                if !old_in && !new_in {
+                    continue;
+                }
+                // Index entry is never written when membership + key + pk are unchanged: no lock needed.
+                if old_in && new_in && new_idx_key == old_idx_key && new_pk_bytes == old_pk_bytes {
                     continue;
                 }
                 lock_targets.push((idx_tree, old_idx_key.clone()));
@@ -3582,6 +3628,9 @@ impl Executor {
             if idx_meta.unique {
                 let mut batch_seen_keys = HashSet::new();
                 for (old_pk_bytes, _, _, new_tuple) in &planned_updates {
+                    if !Self::predicate_matches(schema, new_tuple, &idx_meta.predicate) {
+                        continue;
+                    }
                     if col_pos.iter().any(|&i| matches!(new_tuple[i], Value::Null)) {
                         continue;
                     }
@@ -3612,10 +3661,18 @@ impl Executor {
             if new_pk_bytes != old_pk_bytes {
                 let _ = txn_mgr.delete(txn_id, &tree, old_pk_bytes)?;
             }
-            for (_, col_pos, idx_tree) in &idx_trees {
+            for (idx_meta, col_pos, idx_tree) in &idx_trees {
                 let old_idx_key = Self::ikey(col_pos, old_tuple);
                 let new_idx_key = Self::ikey(col_pos, new_tuple);
-                if old_idx_key != new_idx_key || old_pk_bytes != new_pk_bytes {
+                let old_in = Self::predicate_matches(schema, old_tuple, &idx_meta.predicate);
+                let new_in = Self::predicate_matches(schema, new_tuple, &idx_meta.predicate);
+                if !old_in {
+                    continue;
+                }
+                if old_in && new_in && old_idx_key == new_idx_key && old_pk_bytes == new_pk_bytes {
+                    continue;
+                }
+                if true {
                     let (mut pks, old_raw) =
                         Self::idx_read_all(txn_mgr, txn_id, idx_tree, &old_idx_key)?;
                     if !pks.is_empty() {
@@ -3641,10 +3698,18 @@ impl Executor {
             let new_row_bytes = Tuple::serialize_txn(new_tuple, txn_mgr, txn_id)?;
             txn_mgr.put(txn_id, &tree, new_pk_bytes, &new_row_bytes)?;
 
-            for (_, col_pos, idx_tree) in &idx_trees {
+            for (idx_meta, col_pos, idx_tree) in &idx_trees {
                 let old_idx_key = Self::ikey(col_pos, old_tuple);
                 let new_idx_key = Self::ikey(col_pos, new_tuple);
-                if old_idx_key != new_idx_key || old_pk_bytes != new_pk_bytes {
+                let old_in = Self::predicate_matches(schema, old_tuple, &idx_meta.predicate);
+                let new_in = Self::predicate_matches(schema, new_tuple, &idx_meta.predicate);
+                if !new_in {
+                    continue;
+                }
+                if old_in && new_in && old_idx_key == new_idx_key && old_pk_bytes == new_pk_bytes {
+                    continue;
+                }
+                if true {
                     let (mut pks, old_raw) =
                         Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_idx_key)?;
                     if !pks.contains(new_pk_bytes) {

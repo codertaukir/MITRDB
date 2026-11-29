@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub use mitrdb_catalog::{
-    Catalog, ColumnDef, DataType, IndexMetadata, KeyBound, KeyRange, TableSchema,
+    Catalog, ColumnDef, DataType, IndexMetadata, IndexPredicate, KeyBound, KeyRange, TableSchema,
 };
 use mitrdb_common::{Error, Result};
 
@@ -617,6 +617,7 @@ pub enum Statement {
         column_name: String,
         unique: bool,
         if_not_exists: bool,
+        predicate: Option<mitrdb_catalog::IndexPredicate>,
     },
     DropIndex {
         index_name: String,
@@ -942,6 +943,7 @@ pub enum PhysicalPlan {
         column_name: String,
         unique: bool,
         if_not_exists: bool,
+        predicate: Option<mitrdb_catalog::IndexPredicate>,
     },
     DropIndex {
         index_name: String,
@@ -1371,12 +1373,14 @@ impl QueryEngine {
                 column_name,
                 unique,
                 if_not_exists,
+                predicate,
             } => Ok(PhysicalPlan::CreateIndex {
                 index_name,
                 table_name,
                 column_name,
                 unique,
                 if_not_exists,
+                predicate,
             }),
             Statement::DropIndex { index_name } => Ok(PhysicalPlan::DropIndex { index_name }),
             Statement::InsertMany { table_name, rows } => {
@@ -3737,8 +3741,9 @@ impl QueryEngine {
         let open_paren = after_on
             .find('(')
             .ok_or_else(|| Error::TransactionError("Missing '(' in CREATE INDEX".to_string()))?;
-        let close_paren = after_on
-            .rfind(')')
+        let close_paren = after_on[open_paren..]
+            .find(')')
+            .map(|i| i + open_paren)
             .ok_or_else(|| Error::TransactionError("Missing ')' in CREATE INDEX".to_string()))?;
         let table_name = after_on[..open_paren].trim().to_string();
         let mut parts: Vec<String> = Vec::new();
@@ -3759,12 +3764,47 @@ impl QueryEngine {
             ));
         }
         let column_name = parts.join(",");
+        let after_close = after_on[close_paren + 1..].trim();
+        let predicate = if after_close.is_empty() {
+            None
+        } else {
+            let up_after = after_close.to_uppercase();
+            if !up_after.starts_with("WHERE ") {
+                return Err(Error::TransactionError(format!(
+                    "Unexpected trailing '{}' in CREATE INDEX, only WHERE col IS [NOT] NULL supported",
+                    after_close
+                )));
+            }
+            let where_rest = after_close[6..].trim();
+            let up_where = where_rest.to_uppercase();
+            let is_pos = up_where.find(" IS ").ok_or_else(|| {
+                Error::TransactionError("Partial index needs WHERE col IS [NOT] NULL".to_string())
+            })?;
+            let pred_col = where_rest[..is_pos].trim();
+            Self::validate_name("column", pred_col)?;
+            let after_is = where_rest[is_pos + 4..].trim();
+            let up_after_is = after_is.to_uppercase();
+            let is_null = if up_after_is == "NULL" {
+                true
+            } else if up_after_is == "NOT NULL" {
+                false
+            } else {
+                return Err(Error::TransactionError(
+                    "Partial index WHERE must be col IS NULL or col IS NOT NULL".to_string(),
+                ));
+            };
+            Some(mitrdb_catalog::IndexPredicate {
+                column: pred_col.to_string(),
+                is_null,
+            })
+        };
         Ok(Statement::CreateIndex {
             index_name,
             table_name,
             column_name,
             unique,
             if_not_exists,
+            predicate,
         })
     }
 
