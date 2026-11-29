@@ -344,8 +344,12 @@ impl RecoveryManager {
                     let curr_page = self.bpm.fetch_page(rec.page_id)?;
                     let curr_page_lsn = curr_page.page_lsn();
                     self.bpm.unpin_page(rec.page_id, false)?;
-                    let is_stale =
-                        curr_page_lsn > cur_lsn && !generated_clrs.contains(&curr_page_lsn);
+                    let is_stale = curr_page_lsn > cur_lsn
+                        && !generated_clrs.contains(&curr_page_lsn)
+                        && record_by_lsn
+                            .get(&curr_page_lsn)
+                            .map(|r| committed_txns.contains(&r.txn_id))
+                            .unwrap_or(true);
                     if !is_stale {
                         self.bpm.update_page_data(rec.page_id, |p| {
                             p.data[offset..offset + len].copy_from_slice(&undo_payload);
