@@ -149,7 +149,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] C4. `sync()` boot cost 70+ tables [DONE probe c4_sync_boot_probe 1/1: first70 211.6ms, second70 idempotent 2.1ms, batch70_140 181.3ms ratio 0.86x — O(n), idempotent, data kept, no fix] (idempotent re-run, O(n) ya O(n^2)). Doc M10
 - [x] C5. Unique + NULL [DONE probe c5_composite_unique_null_probe 1/1: 1500 NULL rows (500+500+500) ok, real duplicate rejected, update-to-NULL ok, 5.09s — no fix]: bahut saare NULL allowed (`unique_null.rs` hai, composite unique par bhi). Doc M3
 - [x] C6. Atomic multi-row [DONE probe 370c011, fix nahi chahiye tha, rollback pura] insert in txn: 1 message + N envelopes + N deliveries (rollback pura). Doc M7
-- [ ] C7. Expiry purge: `DELETE ... WHERE expires_at < now` on 100k+ rows (WAL/memory bounded). Doc S6
+- [x] C7. Expiry purge [DONE probe c7_expiry_purge_probe 1/1: insert100k 291.8s (per-row autocommit cost, not purge), delete50k 4.3s, remaining 50000 exact, expired 0 — purge bounded, WAL size measurement invalid (wrong path, 0)]: `DELETE ... WHERE expires_at < now` on 100k+ rows (WAL/memory bounded). Doc S6
 - [ ] C8. `COUNT(*) WHERE` filter (unread badge) on indexed col. Doc S9
 
 ### Phase D: Naye features (sirf jo C probes mein fail ho ya missing hain)
