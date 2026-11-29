@@ -341,55 +341,6 @@ impl RecoveryManager {
                     generated_clrs.insert(clr_lsn);
 
                     self.bpm.unmark_page_free(rec.page_id);
-                    if offset == PAGE_HEADER_SIZE || offset == PAGE_HEADER_SIZE + 16 {
-                        let parse_keys = |buf: &[u8]| -> Vec<Vec<u8>> {
-                            if offset == PAGE_HEADER_SIZE + 16 {
-                                if buf.len() < 2 {
-                                    return Vec::new();
-                                }
-                                let key_cnt =
-                                    u16::from_le_bytes(buf[0..2].try_into().unwrap()) as usize;
-                                let mut pos = 2usize;
-                                let mut keys = Vec::new();
-                                for _ in 0..key_cnt {
-                                    if pos + 4 > buf.len() {
-                                        break;
-                                    }
-                                    let klen =
-                                        u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap())
-                                            as usize;
-                                    let vlen = u16::from_le_bytes(
-                                        buf[pos + 2..pos + 4].try_into().unwrap(),
-                                    ) as usize;
-                                    pos += 4;
-                                    if pos + klen + vlen > buf.len() {
-                                        break;
-                                    }
-                                    keys.push(buf[pos..pos + klen].to_vec());
-                                    pos += klen + vlen;
-                                }
-                                return keys;
-                            }
-                            if offset != PAGE_HEADER_SIZE
-                                || buf.len() != PAGE_SIZE - PAGE_HEADER_SIZE
-                            {
-                                return Vec::new();
-                            }
-                            let mut tmp =
-                                crate::page::Page::new_empty(rec.page_id, PAGE_TYPE_BTREE_LEAF);
-                            tmp.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(buf);
-                            crate::btree::BTreeNode::from_page(&tmp)
-                                .map(|n| n.keys)
-                                .unwrap_or_default()
-                        };
-                        let rkeys = parse_keys(&rec.redo_data);
-                        let ukeys = parse_keys(&undo_payload);
-                        for rk in rkeys {
-                            if !ukeys.iter().any(|uk| uk == &rk) {
-                                uncommitted_leaf_keys.push((max_txn, rk));
-                            }
-                        }
-                    }
                     let curr_page = self.bpm.fetch_page(rec.page_id)?;
                     let curr_page_lsn = curr_page.page_lsn();
                     self.bpm.unpin_page(rec.page_id, false)?;
@@ -513,6 +464,9 @@ impl RecoveryManager {
                                 if offset != PAGE_HEADER_SIZE
                                     || buf.len() != PAGE_SIZE - PAGE_HEADER_SIZE
                                 {
+                                    return Vec::new();
+                                }
+                                if buf.is_empty() || buf[0] != NODE_KIND_LEAF {
                                     return Vec::new();
                                 }
                                 let mut tmp =
