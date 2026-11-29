@@ -248,7 +248,14 @@ impl RecoveryManager {
         }
 
         let mut undone_count = 0;
-        let mut generated_clrs = std::collections::HashSet::new();
+        // Seed with CLRs already in WAL (e.g. from a crashed prior recovery run).
+        // Otherwise a prior run's CLR makes the next undo look stale and it gets
+        // skipped while still counting as undone.
+        let mut generated_clrs: std::collections::HashSet<Lsn> = record_by_lsn
+            .values()
+            .filter(|r| r.record_type == LogRecordType::Clr)
+            .map(|r| r.lsn)
+            .collect();
         let mut skipped_undos = Vec::new();
         let mut uncommitted_leaf_keys: Vec<(TxnId, Vec<u8>)> = Vec::new();
         while !active_txns.is_empty() {
