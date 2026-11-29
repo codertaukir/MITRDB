@@ -600,6 +600,7 @@ impl BufferPoolManager {
     }
 
     pub fn install_blank_page(&self, page_id: PageId) -> Result<()> {
+        self.disk_manager.unmark_page_free(page_id);
         self.disk_manager.ensure_page_capacity(page_id)?;
         let mut shards = self.lock_all_shards_write();
         let s = shard_of(page_id);
