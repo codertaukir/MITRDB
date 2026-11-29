@@ -341,14 +341,43 @@ impl RecoveryManager {
                     generated_clrs.insert(clr_lsn);
 
                     self.bpm.unmark_page_free(rec.page_id);
-                    if rec.redo_data.first().copied() == Some(NODE_KIND_LEAF) {
+                    if offset == PAGE_HEADER_SIZE || offset == PAGE_HEADER_SIZE + 16 {
                         let parse_keys = |buf: &[u8]| -> Vec<Vec<u8>> {
+                            if offset == PAGE_HEADER_SIZE + 16 {
+                                if buf.len() < 2 {
+                                    return Vec::new();
+                                }
+                                let key_cnt =
+                                    u16::from_le_bytes(buf[0..2].try_into().unwrap()) as usize;
+                                let mut pos = 2usize;
+                                let mut keys = Vec::new();
+                                for _ in 0..key_cnt {
+                                    if pos + 4 > buf.len() {
+                                        break;
+                                    }
+                                    let klen =
+                                        u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap())
+                                            as usize;
+                                    let vlen = u16::from_le_bytes(
+                                        buf[pos + 2..pos + 4].try_into().unwrap(),
+                                    ) as usize;
+                                    pos += 4;
+                                    if pos + klen + vlen > buf.len() {
+                                        break;
+                                    }
+                                    keys.push(buf[pos..pos + klen].to_vec());
+                                    pos += klen + vlen;
+                                }
+                                return keys;
+                            }
+                            if offset != PAGE_HEADER_SIZE
+                                || buf.len() != PAGE_SIZE - PAGE_HEADER_SIZE
+                            {
+                                return Vec::new();
+                            }
                             let mut tmp =
                                 crate::page::Page::new_empty(rec.page_id, PAGE_TYPE_BTREE_LEAF);
-                            let end = offset + buf.len();
-                            if end <= tmp.data.len() {
-                                tmp.data[offset..end].copy_from_slice(buf);
-                            }
+                            tmp.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(buf);
                             crate::btree::BTreeNode::from_page(&tmp)
                                 .map(|n| n.keys)
                                 .unwrap_or_default()
@@ -450,14 +479,45 @@ impl RecoveryManager {
                             Ok(())
                         })?;
                     } else {
-                        if rec.redo_data.first().copied() == Some(NODE_KIND_LEAF) {
+                        if offset == PAGE_HEADER_SIZE || offset == PAGE_HEADER_SIZE + 16 {
                             let parse_keys = |buf: &[u8]| -> Vec<Vec<u8>> {
+                                if offset == PAGE_HEADER_SIZE + 16 {
+                                    if buf.len() < 2 {
+                                        return Vec::new();
+                                    }
+                                    let key_cnt =
+                                        u16::from_le_bytes(buf[0..2].try_into().unwrap()) as usize;
+                                    let mut pos = 2usize;
+                                    let mut keys = Vec::new();
+                                    for _ in 0..key_cnt {
+                                        if pos + 4 > buf.len() {
+                                            break;
+                                        }
+                                        let klen = u16::from_le_bytes(
+                                            buf[pos..pos + 2].try_into().unwrap(),
+                                        )
+                                            as usize;
+                                        let vlen = u16::from_le_bytes(
+                                            buf[pos + 2..pos + 4].try_into().unwrap(),
+                                        )
+                                            as usize;
+                                        pos += 4;
+                                        if pos + klen + vlen > buf.len() {
+                                            break;
+                                        }
+                                        keys.push(buf[pos..pos + klen].to_vec());
+                                        pos += klen + vlen;
+                                    }
+                                    return keys;
+                                }
+                                if offset != PAGE_HEADER_SIZE
+                                    || buf.len() != PAGE_SIZE - PAGE_HEADER_SIZE
+                                {
+                                    return Vec::new();
+                                }
                                 let mut tmp =
                                     crate::page::Page::new_empty(rec.page_id, PAGE_TYPE_BTREE_LEAF);
-                                let end = offset + buf.len();
-                                if end <= tmp.data.len() {
-                                    tmp.data[offset..end].copy_from_slice(buf);
-                                }
+                                tmp.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(buf);
                                 crate::btree::BTreeNode::from_page(&tmp)
                                     .map(|n| n.keys)
                                     .unwrap_or_default()
