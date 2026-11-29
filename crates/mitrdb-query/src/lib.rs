@@ -565,6 +565,16 @@ pub struct OrderByClause {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertRhs {
+    Excluded(String),
+    Literal(Value),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertValue {
+    Excluded(usize),
+    Literal(Value),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
     CreateTable {
         name: String,
@@ -623,6 +633,14 @@ pub enum Statement {
         table_name: String,
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
+    },
+    Upsert {
+        table_name: String,
+        columns: Option<Vec<String>>,
+        values: Vec<Value>,
+        conflict_cols: Vec<String>,
+        do_nothing: bool,
+        assignments: Vec<(String, UpsertRhs)>,
     },
     Update {
         table_name: String,
@@ -760,6 +778,18 @@ impl Statement {
     fn bind_params(&mut self, params: &[Value], used: &mut [bool]) -> Result<()> {
         match self {
             Statement::Insert { values, .. } => bind_row(values, params, used)?,
+            Statement::Upsert {
+                values,
+                assignments,
+                ..
+            } => {
+                bind_row(values, params, used)?;
+                for (_, rhs) in assignments.iter_mut() {
+                    if let UpsertRhs::Literal(v) = rhs {
+                        bind_value(v, params, used)?;
+                    }
+                }
+            }
             Statement::InsertMany { rows, .. } | Statement::InsertColumns { rows, .. } => {
                 for r in rows.iter_mut() {
                     bind_row(r, params, used)?;
@@ -923,6 +953,13 @@ pub enum PhysicalPlan {
     InsertMany {
         schema: TableSchema,
         rows: Vec<Vec<Value>>,
+    },
+    Upsert {
+        schema: TableSchema,
+        values: Vec<Value>,
+        conflict_cols: Vec<usize>,
+        assignments: Vec<(usize, UpsertValue)>,
+        do_nothing: bool,
     },
     Update {
         schema: TableSchema,
@@ -1420,6 +1457,72 @@ impl QueryEngine {
                         rows: full_rows,
                     })
                 }
+            }
+            Statement::Upsert {
+                table_name,
+                columns,
+                values,
+                conflict_cols,
+                do_nothing,
+                assignments,
+            } => {
+                let schema = self.catalog.get_table_schema(&table_name)?.ok_or_else(|| {
+                    Error::TransactionError(format!("Table '{}' not found", table_name))
+                })?;
+                let mut full = vec![Value::Null; schema.columns.len()];
+                if let Some(cols) = columns {
+                    if cols.len() != values.len() {
+                        return Err(Error::TransactionError(format!(
+                            "Column count mismatch on UPSERT into '{}'",
+                            table_name
+                        )));
+                    }
+                    for (name, v) in cols.iter().zip(values.iter()) {
+                        let idx = Self::resolve_column_index(&schema, name)?;
+                        full[idx] = v.to_owned();
+                    }
+                } else {
+                    if values.len() != schema.columns.len() {
+                        return Err(Error::TransactionError(format!(
+                            "Column count mismatch on UPSERT into '{}'",
+                            table_name
+                        )));
+                    }
+                    full = values.to_owned();
+                }
+                for (col, val) in schema.columns.iter().zip(full.iter()) {
+                    Self::validate_column_value(&table_name, col, val)?;
+                }
+                let mut conflict_idx = Vec::with_capacity(conflict_cols.len());
+                for c in conflict_cols {
+                    conflict_idx.push(Self::resolve_column_index(&schema, &c)?);
+                }
+                if conflict_idx.is_empty() {
+                    return Err(Error::TransactionError(
+                        "ON CONFLICT needs at least one column".to_string(),
+                    ));
+                }
+                let mut bound = Vec::with_capacity(assignments.len());
+                for (target, rhs) in assignments {
+                    let ti = Self::resolve_column_index(&schema, &target)?;
+                    let v = match rhs {
+                        UpsertRhs::Excluded(col) => {
+                            UpsertValue::Excluded(Self::resolve_column_index(&schema, &col)?)
+                        }
+                        UpsertRhs::Literal(v) => {
+                            Self::validate_column_value(&table_name, &schema.columns[ti], &v)?;
+                            UpsertValue::Literal(v.to_owned())
+                        }
+                    };
+                    bound.push((ti, v));
+                }
+                Ok(PhysicalPlan::Upsert {
+                    schema,
+                    values: full,
+                    conflict_cols: conflict_idx,
+                    assignments: bound,
+                    do_nothing: do_nothing.to_owned(),
+                })
             }
             Statement::Insert { table_name, values } => {
                 let schema = self.catalog.get_table_schema(&table_name)?.ok_or_else(|| {
@@ -2028,10 +2131,18 @@ impl QueryEngine {
                     let parts: Vec<&str> = im2.column_name.split(',').collect();
                     let pos_opt = parts.iter().position(|x| *x == sc);
                     let pos_ok = pos_opt.is_some_and(|pos| {
-                        if pos == 0 { return false; }
-                        let same = Self::composite_prefix_range(&schema, &indexes, &bf.predicate, pos).is_some_and(|(im2b, _)| im2b.column_name == im2.column_name);
-                        if !same { return false; }
-                        let longer = Self::composite_prefix_range(&schema, &indexes, &bf.predicate, pos + 1).is_some_and(|(im2c, _)| im2c.column_name == im2.column_name);
+                        if pos == 0 {
+                            return false;
+                        }
+                        let same =
+                            Self::composite_prefix_range(&schema, &indexes, &bf.predicate, pos)
+                                .is_some_and(|(im2b, _)| im2b.column_name == im2.column_name);
+                        if !same {
+                            return false;
+                        }
+                        let longer =
+                            Self::composite_prefix_range(&schema, &indexes, &bf.predicate, pos + 1)
+                                .is_some_and(|(im2c, _)| im2c.column_name == im2.column_name);
                         !longer
                     });
                     if pos_ok {
@@ -3765,7 +3876,110 @@ impl QueryEngine {
         Some(groups)
     }
 
+    fn parse_on_conflict(
+        conflict_sql: &str,
+    ) -> Result<(Vec<String>, bool, Vec<(String, UpsertRhs)>)> {
+        let s = conflict_sql.trim().trim_end_matches(';').trim();
+        if !s.starts_with('(') {
+            return Err(Error::TransactionError(
+                "ON CONFLICT needs (cols)".to_string(),
+            ));
+        }
+        let close = s
+            .find(')')
+            .ok_or_else(|| Error::TransactionError("Unclosed ON CONFLICT (cols)".to_string()))?;
+        let cols_str = &s[1..close];
+        let mut cols = Vec::new();
+        for c in Self::split_top_level_commas(cols_str) {
+            let n = c.trim().trim_matches('"').trim();
+            if !n.is_empty() {
+                cols.push(n.to_string());
+            }
+        }
+        if cols.is_empty() {
+            return Err(Error::TransactionError(
+                "ON CONFLICT needs at least one column".to_string(),
+            ));
+        }
+        let rest = s[close + 1..].trim();
+        let up = rest.to_ascii_uppercase();
+        if up == "DO NOTHING" {
+            return Ok((cols, true, Vec::new()));
+        }
+        if !up.starts_with("DO UPDATE") {
+            return Err(Error::TransactionError(
+                "Expected DO NOTHING or DO UPDATE".to_string(),
+            ));
+        }
+        let after = rest[9..].trim();
+        let up2 = after.to_ascii_uppercase();
+        if !up2.starts_with("SET") {
+            return Err(Error::TransactionError("DO UPDATE needs SET".to_string()));
+        }
+        let assign_str = after[3..].trim().trim_end_matches(';').trim();
+        let mut out = Vec::new();
+        for part in Self::split_top_level_commas(assign_str) {
+            let eq = part.find('=').ok_or_else(|| {
+                Error::TransactionError("Bad assignment in DO UPDATE".to_string())
+            })?;
+            let target = part[..eq].trim().trim_matches('"').to_string();
+            let rhs = part[eq + 1..].trim();
+            if rhs.to_ascii_uppercase().starts_with("EXCLUDED.") {
+                out.push((
+                    target,
+                    UpsertRhs::Excluded(rhs[9..].trim().trim_matches('"').to_string()),
+                ));
+            } else {
+                out.push((target, UpsertRhs::Literal(Self::parse_literal(rhs)?)));
+            }
+        }
+        Ok((cols, false, out))
+    }
     fn parse_insert(sql: &str) -> Result<Statement> {
+        {
+            let upper_sql = sql.to_ascii_uppercase();
+            if let Some(pos) = Self::find_top_level_keyword(&upper_sql, " ON CONFLICT ") {
+                let base_sql = &sql[..pos];
+                let conflict_sql = &sql[pos + " ON CONFLICT ".len()..];
+                let base = Self::parse_insert(base_sql)?;
+                let (conflict_cols, do_nothing, assignments) =
+                    Self::parse_on_conflict(conflict_sql)?;
+                return match base {
+                    Statement::Insert { table_name, values } => Ok(Statement::Upsert {
+                        table_name,
+                        columns: None,
+                        values,
+                        conflict_cols,
+                        do_nothing,
+                        assignments,
+                    }),
+                    Statement::InsertColumns {
+                        table_name,
+                        columns,
+                        rows,
+                    } => {
+                        if rows.len() != 1 {
+                            return Err(Error::TransactionError(
+                                "ON CONFLICT supports single-row INSERT only in D1".to_string(),
+                            ));
+                        }
+                        let values = rows.into_iter().next().unwrap();
+                        Ok(Statement::Upsert {
+                            table_name,
+                            columns: Some(columns),
+                            values,
+                            conflict_cols,
+                            do_nothing,
+                            assignments,
+                        })
+                    }
+                    _ => Err(Error::TransactionError(
+                        "ON CONFLICT only with single-row INSERT".to_string(),
+                    )),
+                };
+            }
+        }
+
         let rest = sql[12..].trim();
         let values_pos = Self::find_top_level_keyword(rest, "VALUES")
             .ok_or_else(|| Error::TransactionError("Missing VALUES in INSERT".to_string()))?;

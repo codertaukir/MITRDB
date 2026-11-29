@@ -781,6 +781,7 @@ mod files;
 mod perms;
 pub use files::{FileStore, StoredFile};
 mod table;
+pub use crate::table::UpsertSet;
 pub use table::{Delete, IntoValue, Query, Rows, Table, Update, val};
 
 mod schema_builder;

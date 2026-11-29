@@ -7,9 +7,8 @@
 use mitrdb_storage::{
     INLINE_BLOB_MAX_BYTES, MAX_INLINE_TUPLE_BYTES, MAX_OVERFLOW_PAYLOAD_BYTES,
     OVERFLOW_DESCRIPTOR_LEN, OVERFLOW_DESCRIPTOR_V2_LEN, OverflowDescriptor, TUPLE_TAG_BOOL,
-    TUPLE_TAG_BYTES, TUPLE_TAG_FLOAT, TUPLE_TAG_INT64, TUPLE_TAG_NULL,
-    TUPLE_TAG_OVERFLOW_BLOB, TUPLE_TAG_OVERFLOW_BYTES, TUPLE_TAG_OVERFLOW_TEXT,
-    TUPLE_TAG_OVERFLOW_TUPLE, TUPLE_TAG_TEXT,
+    TUPLE_TAG_BYTES, TUPLE_TAG_FLOAT, TUPLE_TAG_INT64, TUPLE_TAG_NULL, TUPLE_TAG_OVERFLOW_BLOB,
+    TUPLE_TAG_OVERFLOW_BYTES, TUPLE_TAG_OVERFLOW_TEXT, TUPLE_TAG_OVERFLOW_TUPLE, TUPLE_TAG_TEXT,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
@@ -19,7 +18,7 @@ use mitrdb_common::{Error, Result, TxnId};
 use mitrdb_query::{
     AggregateFunc, BoundAggregate, BoundFilter, BoundGroupOrderBy, BoundHavingPredicate,
     BoundPredicate, BoundSelectItem, Catalog, ColumnDef, CompareOp, DataType, JoinProjSource,
-    JoinType, PhysicalPlan, QueryEngine, TableSchema, Value,
+    JoinType, PhysicalPlan, QueryEngine, TableSchema, UpsertValue, Value,
 };
 use mitrdb_txn::{IsolationLevel, KeyBound, KeyRange, LockKey, LockMode, TxnManager};
 
@@ -466,7 +465,9 @@ impl Tuple {
                 }
                 TUPLE_TAG_OVERFLOW_BLOB => {
                     if pos + OVERFLOW_DESCRIPTOR_V2_LEN > buf.len() {
-                        return Err(Error::PageCorrupted("Truncated overflow Blob descriptor".to_string()));
+                        return Err(Error::PageCorrupted(
+                            "Truncated overflow Blob descriptor".to_string(),
+                        ));
                     }
                     let head = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
                     let total = u64::from_le_bytes(buf[pos + 8..pos + 16].try_into().unwrap());
@@ -1740,6 +1741,41 @@ impl Executor {
                 }
 
                 Ok(ExecutionResult::Ok)
+            }
+            PhysicalPlan::Upsert {
+                schema,
+                values,
+                conflict_cols,
+                assignments,
+                do_nothing,
+            } => {
+                let (tid, auto_commit) = Self::ensure_txn(txn_mgr, *active_txn, default_isolation)?;
+                let mark = Self::stmt_mark(txn_mgr, tid, auto_commit);
+                let res = self.exec_upsert(
+                    catalog,
+                    txn_mgr,
+                    tid,
+                    &schema,
+                    &values,
+                    &conflict_cols,
+                    &assignments,
+                    do_nothing,
+                );
+                let res = Self::stmt_rollback_on_err(txn_mgr, tid, mark, active_txn, res);
+                if auto_commit {
+                    match res {
+                        Ok(_) => {
+                            Self::commit_or_abort(txn_mgr, tid)?;
+                            catalog.sync_roots()?;
+                        }
+                        Err(e) => {
+                            txn_mgr.abort(tid)?;
+                            catalog.sync_roots()?;
+                            return Err(e);
+                        }
+                    }
+                }
+                res
             }
             PhysicalPlan::Insert { schema, values } => {
                 let (tid, auto_commit) = Self::ensure_txn(txn_mgr, *active_txn, default_isolation)?;
@@ -3064,6 +3100,146 @@ impl Executor {
             o.extend_from_slice(&k);
         }
         o
+    }
+
+    fn exec_upsert(
+        &self,
+        catalog: &Catalog,
+        txn_mgr: &TxnManager,
+        txn_id: TxnId,
+        schema: &TableSchema,
+        values: &[Value],
+        conflict_cols: &[usize],
+        assignments: &[(usize, UpsertValue)],
+        do_nothing: bool,
+    ) -> Result<ExecutionResult> {
+        if values.len() != schema.columns.len() {
+            return Err(Error::TransactionError(format!(
+                "Column count mismatch on UPSERT into '{}'",
+                schema.name
+            )));
+        }
+        for (col, val) in schema.columns.iter().zip(values.iter()) {
+            Self::validate_column_value(&schema.name, col, val)?;
+        }
+        if conflict_cols.is_empty() {
+            return Err(Error::TransactionError(
+                "ON CONFLICT needs at least one column".to_string(),
+            ));
+        }
+        if conflict_cols.len() != 1 {
+            return Err(Error::TransactionError(
+                "D1: ON CONFLICT supports single PRIMARY KEY or unique column".to_string(),
+            ));
+        }
+        let conflict_idx = conflict_cols[0];
+        let pk_idx = Self::primary_key_index(schema);
+        let tree = catalog.table_tree(schema.table_id).ok_or_else(|| {
+            Error::TransactionError("Table storage B+Tree not initialized".to_string())
+        })?;
+        let pk_bytes = values[pk_idx].to_key_bytes();
+        let indexes = catalog.get_table_indexes(schema.table_id);
+        let mut idx_writes = Vec::new();
+        for idx_meta in &indexes {
+            if let Some(col_pos) = Self::idx_cols(schema, &idx_meta.column_name) {
+                if let Some(idx_tree) = catalog.index_tree(idx_meta.index_id) {
+                    idx_writes.push((idx_meta.clone(), idx_tree, Self::ikey(&col_pos, values)));
+                }
+            }
+        }
+        let mut lock_targets = Vec::with_capacity(1 + idx_writes.len());
+        lock_targets.push((&tree, pk_bytes.clone()));
+        for (_, idx_tree, idx_key) in &idx_writes {
+            lock_targets.push((idx_tree, idx_key.clone()));
+        }
+        txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
+        let mut existing_pk: Option<Vec<u8>> = None;
+        if txn_mgr.get(txn_id, &tree, &pk_bytes)?.is_some() {
+            existing_pk = Some(pk_bytes.clone());
+        }
+        if existing_pk.is_none() {
+            for (idx_meta, idx_tree, idx_key) in &idx_writes {
+                if !idx_meta.unique {
+                    continue;
+                }
+                let cols = Self::idx_cols(schema, &idx_meta.column_name).unwrap_or_default();
+                if !cols.iter().any(|&i| conflict_cols.contains(&i)) {
+                    continue;
+                }
+                if matches!(values[conflict_idx], Value::Null) {
+                    continue;
+                }
+                let (pks, _) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, idx_key)?;
+                if let Some(p) = pks.into_iter().find(|p| p != &pk_bytes) {
+                    existing_pk = Some(p);
+                    break;
+                }
+            }
+        }
+        let Some(existing_pk) = existing_pk else {
+            return self.exec_insert(catalog, txn_mgr, txn_id, schema, values);
+        };
+        if do_nothing {
+            return Ok(ExecutionResult::Affected(0));
+        }
+        let old_raw = txn_mgr
+            .get(txn_id, &tree, &existing_pk)?
+            .ok_or_else(|| Error::TransactionError("Conflicting row vanished".to_string()))?;
+        let old_values = Tuple::deserialize(&old_raw)?;
+        let mut new_values = old_values.clone();
+        for (target, v) in assignments {
+            if *target == conflict_idx || *target == pk_idx {
+                return Err(Error::TransactionError(
+                    "Cannot update ON CONFLICT / PRIMARY KEY column in DO UPDATE".to_string(),
+                ));
+            }
+            let nv = match v {
+                UpsertValue::Excluded(i) => values[*i].clone(),
+                UpsertValue::Literal(v) => v.clone(),
+            };
+            Self::validate_column_value(&schema.name, &schema.columns[*target], &nv)?;
+            new_values[*target] = nv;
+        }
+        let new_pk = new_values[pk_idx].to_key_bytes();
+        if new_pk != existing_pk {
+            return Err(Error::TransactionError(
+                "DO UPDATE cannot change PRIMARY KEY in D1".to_string(),
+            ));
+        }
+        for (idx_meta, idx_tree, _) in &idx_writes {
+            let cols = Self::idx_cols(schema, &idx_meta.column_name).unwrap_or_default();
+            if cols.is_empty() {
+                continue;
+            }
+            let old_key = Self::ikey(&cols, &old_values);
+            let new_key = Self::ikey(&cols, &new_values);
+            if old_key == new_key {
+                continue;
+            }
+            if idx_meta.unique && !cols.iter().any(|&i| matches!(new_values[i], Value::Null)) {
+                let (pks, _) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_key)?;
+                if pks.iter().any(|p| p != &existing_pk) {
+                    return Err(Error::WriteConflict(format!(
+                        "Duplicate key violates unique index '{}'",
+                        idx_meta.name
+                    )));
+                }
+            }
+            let (mut old_pks, old_raw_idx) =
+                Self::idx_read_all(txn_mgr, txn_id, idx_tree, &old_key)?;
+            old_pks.retain(|p| p != &existing_pk);
+            Self::idx_write_all(txn_mgr, txn_id, idx_tree, &old_key, &old_pks, &old_raw_idx)?;
+            let (mut new_pks, new_raw_idx) =
+                Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_key)?;
+            if !new_pks.contains(&existing_pk) {
+                new_pks.push(existing_pk.clone());
+                new_pks.sort();
+            }
+            Self::idx_write_all(txn_mgr, txn_id, idx_tree, &new_key, &new_pks, &new_raw_idx)?;
+        }
+        let new_bytes = Tuple::serialize_txn(&new_values, txn_mgr, txn_id)?;
+        txn_mgr.put(txn_id, &tree, &existing_pk, &new_bytes)?;
+        Ok(ExecutionResult::Affected(1))
     }
 
     fn exec_insert(

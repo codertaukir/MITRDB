@@ -2,6 +2,7 @@ use mitrdb_catalog::{ColumnDef, DataType};
 use mitrdb_common::{Error, Result};
 
 use crate::Server;
+use mitrdb_query::UpsertValue;
 
 /// Easy table helper: `server.table("users").sync("id int primary key, name text")?`
 pub struct Table<'a> {
@@ -441,6 +442,11 @@ impl Table<'_> {
 
 use crate::{ExecutionResult, PhysicalPlan, Value};
 
+pub enum UpsertSet {
+    Excluded(String),
+    Literal(Value),
+}
+
 /// Turn plain Rust values into database values: `val(1)`, `val("text")`, `val(true)`.
 pub trait IntoValue {
     fn into_value(self) -> Value;
@@ -518,6 +524,99 @@ fn check_value(table: &str, col: &ColumnDef, v: &Value) -> Result<()> {
 impl Table<'_> {
     /// Insert one row. Columns can be in any order; missing columns become NULL.
     /// `db.table("users").insert(&[("id", val(1)), ("name", val("Taukir"))])?;`
+    pub fn upsert(
+        &self,
+        row: &[(&str, Value)],
+        conflict_cols: &[&str],
+        updates: &[(&str, UpsertSet)],
+    ) -> Result<usize> {
+        self.upsert_inner(row, conflict_cols, false, updates)
+    }
+    pub fn upsert_do_nothing(
+        &self,
+        row: &[(&str, Value)],
+        conflict_cols: &[&str],
+    ) -> Result<usize> {
+        self.upsert_inner(row, conflict_cols, true, &[])
+    }
+    fn upsert_inner(
+        &self,
+        row: &[(&str, Value)],
+        conflict_cols: &[&str],
+        do_nothing: bool,
+        updates: &[(&str, UpsertSet)],
+    ) -> Result<usize> {
+        self.check_name()?;
+        let schema = self
+            .server
+            .get_table_schema(&self.name)?
+            .ok_or_else(|| bad(format!("table '{}' not found", self.name)))?;
+        for (i, (name, _)) in row.iter().enumerate() {
+            if !schema.columns.iter().any(|c| c.name == *name) {
+                return Err(bad(format!("unknown column '{}'", name)));
+            }
+            if row[..i].iter().any(|(n, _)| n == name) {
+                return Err(bad(format!("column '{}' given twice", name)));
+            }
+        }
+        let defaults = self.load_defaults()?;
+        let mut values = Vec::with_capacity(schema.columns.len());
+        for col in &schema.columns {
+            let v = row
+                .iter()
+                .find(|(n, _)| *n == col.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| defaults.get(&col.name).cloned().unwrap_or(Value::Null));
+            check_value(&self.name, col, &v)?;
+            values.push(v);
+        }
+        let mut conflict_idx = Vec::with_capacity(conflict_cols.len());
+        for c in conflict_cols {
+            let idx = schema
+                .columns
+                .iter()
+                .position(|col| col.name == *c)
+                .ok_or_else(|| bad(format!("unknown conflict column '{}'", c)))?;
+            conflict_idx.push(idx);
+        }
+        let mut bound = Vec::with_capacity(updates.len());
+        for (target, set) in updates {
+            let ti = schema
+                .columns
+                .iter()
+                .position(|col| col.name == *target)
+                .ok_or_else(|| bad(format!("unknown update column '{}'", target)))?;
+            let v = match set {
+                UpsertSet::Excluded(col) => {
+                    let ei = schema
+                        .columns
+                        .iter()
+                        .position(|c| &c.name == col)
+                        .ok_or_else(|| bad(format!("unknown EXCLUDED column '{}'", col)))?;
+                    UpsertValue::Excluded(ei)
+                }
+                UpsertSet::Literal(v) => {
+                    check_value(&self.name, &schema.columns[ti], v)?;
+                    UpsertValue::Literal(v.clone())
+                }
+            };
+            bound.push((ti, v));
+        }
+        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let _fk_guard = self.fk_guard(false)?;
+        self.check_fks(&names, &values)?;
+        self.check_checks(&names, &values)?;
+        match self.exec_plan(PhysicalPlan::Upsert {
+            schema,
+            values,
+            conflict_cols: conflict_idx,
+            assignments: bound,
+            do_nothing,
+        })? {
+            ExecutionResult::Affected(n) => Ok(n),
+            _ => Ok(1),
+        }
+    }
     pub fn insert(&self, row: &[(&str, Value)]) -> Result<usize> {
         self.check_name()?;
         let schema = self
