@@ -150,7 +150,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] C5. Unique + NULL [DONE probe c5_composite_unique_null_probe 1/1: 1500 NULL rows (500+500+500) ok, real duplicate rejected, update-to-NULL ok, 5.09s — no fix]: bahut saare NULL allowed (`unique_null.rs` hai, composite unique par bhi). Doc M3
 - [x] C6. Atomic multi-row [DONE probe 370c011, fix nahi chahiye tha, rollback pura] insert in txn: 1 message + N envelopes + N deliveries (rollback pura). Doc M7
 - [x] C7. Expiry purge [DONE probe c7_expiry_purge_probe 1/1: insert100k 291.8s (per-row autocommit cost, not purge), delete50k 4.3s, remaining 50000 exact, expired 0 — purge bounded, WAL size measurement invalid (wrong path, 0)]: `DELETE ... WHERE expires_at < now` on 100k+ rows (WAL/memory bounded). Doc S6
-- [ ] C8. `COUNT(*) WHERE` filter (unread badge) on indexed col. Doc S9
+- [x] C8. `COUNT(*) WHERE` [DONE probe c8_count_where_probe 1/1: unread 5000 read 5000 exact, COUNT(*) WHERE 65.92ms Int64(5000), indexed — no fix] filter (unread badge) on indexed col. Doc S9
 
 ### Phase D: Naye features (sirf jo C probes mein fail ho ya missing hain)
 - [ ] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()`. Abhi parser mein nahi hai (grep). Doc S8, push registrations / privacy settings
