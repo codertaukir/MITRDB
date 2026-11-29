@@ -328,23 +328,56 @@ impl BufferPoolManager {
                     None
                 };
                 if let Some(victim_idx) = popped_free {
-                    let (new_page_id, new_page) = self.disk_manager.allocate_page(page_type)?;
-                    let mut target_shard = self.page_tables[shard_of(new_page_id)].write().unwrap();
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        target_shard.entry(new_page_id)
-                    {
+                    let claimed = {
                         let mut frame = self.frames[victim_idx].write().unwrap();
-                        frame.page = new_page.clone();
-                        frame.page_id = Some(new_page_id);
-                        frame.pin_count.store(1, Ordering::Release);
-                        frame.is_dirty.store(false, Ordering::Release);
-                        frame.ref_bit.store(true, Ordering::Release);
-                        entry.insert(victim_idx);
-                        return Ok((new_page_id, new_page));
+                        if frame.pin_count.load(Ordering::Acquire) != 0 || frame.page_id.is_some() {
+                            false
+                        } else {
+                            frame.pin_count.store(1, Ordering::Release);
+                            true
+                        }
+                    };
+                    if claimed {
+                        let alloc = self.disk_manager.allocate_page(page_type);
+                        let (new_page_id, new_page) = match alloc {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let mut frame = self.frames[victim_idx].write().unwrap();
+                                frame.pin_count.store(0, Ordering::Release);
+                                drop(frame);
+                                self.free_frames.lock().unwrap().push(victim_idx);
+                                return Err(e);
+                            }
+                        };
+                        let mut target_shard =
+                            self.page_tables[shard_of(new_page_id)].write().unwrap();
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            target_shard.entry(new_page_id)
+                        {
+                            let mut frame = self.frames[victim_idx].write().unwrap();
+                            if frame.pin_count.load(Ordering::Acquire) == 1
+                                && frame.page_id.is_none()
+                            {
+                                frame.page = new_page.clone();
+                                frame.page_id = Some(new_page_id);
+                                frame.pin_count.store(1, Ordering::Release);
+                                frame.is_dirty.store(false, Ordering::Release);
+                                frame.ref_bit.store(true, Ordering::Release);
+                                entry.insert(victim_idx);
+                                return Ok((new_page_id, new_page));
+                            }
+                            drop(frame);
+                            drop(target_shard);
+                            let _ = self.disk_manager.free_page(new_page_id);
+                        } else {
+                            drop(target_shard);
+                            let _ = self.disk_manager.free_page(new_page_id);
+                            let mut frame = self.frames[victim_idx].write().unwrap();
+                            frame.pin_count.store(0, Ordering::Release);
+                            drop(frame);
+                            self.free_frames.lock().unwrap().push(victim_idx);
+                        }
                     }
-                    drop(target_shard);
-                    let _ = self.disk_manager.free_page(new_page_id);
-                    self.free_frames.lock().unwrap().push(victim_idx);
                 }
             }
             let mut deferred_txns = self.deferred_free_txns.lock().unwrap();
@@ -791,12 +824,12 @@ impl BufferPoolManager {
         shards: &mut [RwLockWriteGuard<'_, HashMap<PageId, usize>>],
     ) -> Result<usize> {
         for (i, frame_lock) in self.frames.iter().enumerate() {
-            let frame = frame_lock.read().unwrap();
-            if frame.page_id.is_none() {
+            let mut frame = frame_lock.write().unwrap();
+            if frame.page_id.is_none() && frame.pin_count.load(Ordering::Acquire) == 0 {
+                frame.pin_count.store(1, Ordering::Release);
                 return Ok(i);
             }
         }
-
         let mut clock_hand = self.clock_hand.lock().unwrap();
         let start_hand = *clock_hand;
         let total_frames = self.pool_size;
@@ -813,15 +846,17 @@ impl BufferPoolManager {
             if frame.ref_bit.load(Ordering::Acquire) {
                 frame.ref_bit.store(false, Ordering::Release);
             } else {
-                if let Some(old_page_id) = frame.page_id {
-                    if frame.is_dirty.load(Ordering::Acquire) {
-                        self.enforce_wal_rule(frame.page.page_lsn())?;
-                        self.disk_manager.write_page(old_page_id, &frame.page)?;
-                        frame.is_dirty.store(false, Ordering::Release);
-                    }
-                    shards[shard_of(old_page_id)].remove(&old_page_id);
-                    frame.page_id = None;
+                let Some(old_page_id) = frame.page_id else {
+                    continue;
+                };
+                if frame.is_dirty.load(Ordering::Acquire) {
+                    self.enforce_wal_rule(frame.page.page_lsn())?;
+                    self.disk_manager.write_page(old_page_id, &frame.page)?;
+                    frame.is_dirty.store(false, Ordering::Release);
                 }
+                shards[shard_of(old_page_id)].remove(&old_page_id);
+                frame.page_id = None;
+                frame.pin_count.store(1, Ordering::Release);
                 GLOBAL_METRICS.record_eviction();
                 return Ok(idx);
             }
