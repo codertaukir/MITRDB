@@ -571,7 +571,6 @@ impl LockManager {
                 let book_started = profiling.then(std::time::Instant::now);
                 let had_wait_edges = state.wait_for.remove(&txn_id).is_some();
                 let mut changes = Vec::new();
-                let mut recorded_keys = HashSet::new();
 
                 for req_key in effective_keys {
                     let is_new_entry = !state.locks.contains_key(&req_key);
@@ -597,7 +596,7 @@ impl LockManager {
                     }
 
                     let new_mode = entry.mode_for(txn_id);
-                    if prev_mode != new_mode && recorded_keys.insert(req_key.clone()) {
+                    if prev_mode != new_mode {
                         changes.push((req_key.clone(), prev_mode));
                     }
                     state.by_txn.entry(txn_id).or_default().insert(req_key);
