@@ -355,7 +355,7 @@ NICE - backend wait nahi karta:
 - [ ] N-2 JSON/JSONB - TEXT JSON pe hai
 - [ ] N-3 Full-text search - nahi hai
 - [ ] N-4 LISTEN/NOTIFY - Redis pubsub pe hai
-- [ ] N-5 Postgres wire - required nahi hai
+- [ ] N-5 Postgres wire - NOT NEEDED, nahi karna hai - MITRDB ka apna TCP + embedded API hi chalega
 
-Result: MUST 10/10 done - kisi bhi backend ke liye, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki.
+Result: MUST 10/10 done - kisi bhi backend ke liye, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki - ye backend / NOT NEEDED wale hain, DB ka kaam nahi hai.
 
