@@ -3336,7 +3336,7 @@ impl Executor {
                     schema.name
                 )));
             }
-            txn_mgr.put(txn_id, &tree, pk_bytes, &row_bytes)?;
+            txn_mgr.put_pre_locked(txn_id, &tree, pk_bytes, &row_bytes)?;
         }
         Ok(ExecutionResult::Affected(rows.len()))
     }

@@ -2364,7 +2364,25 @@ impl TxnManager {
         value: &[u8],
     ) -> Result<()> {
         let started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
-        let result = self.write_key_internal(txn_id, tree, key, Some(value));
+        let result = self.write_key_internal(txn_id, tree, key, Some(value), false);
+        if let Some(started) = started {
+            mitrdb_observe::record_profile_duration(
+                mitrdb_observe::ProfilePhase::TxnPut,
+                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            );
+        }
+        result
+    }
+
+    pub fn put_pre_locked(
+        &self,
+        txn_id: TxnId,
+        tree: &Arc<BPlusTree>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        let started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
+        let result = self.write_key_internal(txn_id, tree, key, Some(value), true);
         if let Some(started) = started {
             mitrdb_observe::record_profile_duration(
                 mitrdb_observe::ProfilePhase::TxnPut,
@@ -2402,7 +2420,7 @@ impl TxnManager {
         if existing.is_none() {
             return Ok(false);
         }
-        if let Err(e) = self.write_key_internal(txn_id, tree, key, None) {
+        if let Err(e) = self.write_key_internal(txn_id, tree, key, None, false) {
             self.lock_manager.rollback_delta(txn_id, lock_delta);
             return Err(e);
         }
@@ -2525,20 +2543,26 @@ impl TxnManager {
         tree: &Arc<BPlusTree>,
         key: &[u8],
         new_value: Option<&[u8]>,
+        skip_lock: bool,
     ) -> Result<()> {
         let profiling = mitrdb_observe::profiling_enabled();
         let skey = Self::scoped_key(tree, key);
 
-        let lock_started = profiling.then(std::time::Instant::now);
-        let lock_delta_opt = self
-            .lock_manager
-            .acquire_point_exclusive_sharded(txn_id, &skey)?;
-        if let Some(started) = lock_started {
-            mitrdb_observe::record_profile_duration(
-                mitrdb_observe::ProfilePhase::LockAcquire,
-                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            );
-        }
+        let lock_delta_opt = if skip_lock {
+            None
+        } else {
+            let lock_started = profiling.then(std::time::Instant::now);
+            let d = self
+                .lock_manager
+                .acquire_point_exclusive_sharded(txn_id, &skey)?;
+            if let Some(started) = lock_started {
+                mitrdb_observe::record_profile_duration(
+                    mitrdb_observe::ProfilePhase::LockAcquire,
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+            }
+            d
+        };
 
         let res = (|| -> Result<()> {
             // PHASE 1-3: Keep this key's 1/64th MVCC shard locked across B+Tree mutation
@@ -2691,7 +2715,7 @@ impl TxnManager {
             Ok(())
         })();
 
-        if res.is_err() {
+        if res.is_err() && !skip_lock {
             if let Some(d) = lock_delta_opt {
                 self.lock_manager.rollback_delta(txn_id, d);
             } else {

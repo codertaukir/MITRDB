@@ -253,7 +253,7 @@ fn main() -> Result<(), String> {
     }
     let mut id = 1usize;
     while id <= rows {
-        let chunk_end = (id + 99).min(rows);
+        let chunk_end = (id + 249).min(rows);
         let mut chunk_rows: Vec<Vec<Value>> = Vec::with_capacity(chunk_end - id + 1);
         for cid in id..=chunk_end {
             chunk_rows.push(vec![
