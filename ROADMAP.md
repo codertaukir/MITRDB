@@ -153,8 +153,8 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] C8. `COUNT(*) WHERE` [DONE probe c8_count_where_probe 1/1: unread 5000 read 5000 exact, COUNT(*) WHERE 65.92ms Int64(5000), indexed — no fix] filter (unread badge) on indexed col. Doc S9
 
 ### Phase D: Naye features (sirf jo C probes mein fail ho ya missing hain)
-- [ ] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()`. Abhi parser mein nahi hai (grep). Doc S8, push registrations / privacy settings
-- [ ] D2. Partial unique index: `CREATE UNIQUE INDEX ... WHERE col IS NULL` (revoked_at IS NULL). Doc S3. Warna app-enforced document karo
+- [x] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()` [DONE probe d1_upsert_probe 2/2, commit 2d49f81] Doc S8, push registrations / privacy settings
+- [x] D2. Partial unique index: `CREATE UNIQUE INDEX ... WHERE col IS NULL` (revoked_at IS NULL) [DONE probe d2_partial_unique_probe 3/3, commit de3b316] Doc S3
 - [x] D3. ENUM: CHECK `IN ('a','b')` on TEXT [DONE probe d3_enum_check_in 2/2: Table add_check_in + ORM check="in (...)" pass, invalid rejected, NULL passes, IN + other check both enforced, comma/quote values ok] Doc S2
 - [ ] D4. Native UUID (16-byte BYTES + helpers) — LOW, app TEXT UUID use karegi. Doc S1
 - [ ] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
