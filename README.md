@@ -334,3 +334,11 @@ MITRDB is at `v0.1.0` (single-node, Linux-only). Issues, benchmarks, and discuss
 ## License
 
 Licensed under the Apache License, Version 2.0. See the [LICENSE](LICENSE) file for details.
+
+## 2026-11-30 - Perf + MITRLY Status
+Perf: raw insert median 62k rows/sec (58k-65k range), durable 50k, full-scan p50 48.7ms - perf_bench 25000 rows, 50 scans, batch 250.
+Commits: 21551aa batched InsertMany, c779d05 put_pre_locked, 2ad429d lockbook cleanup, 460a455 roadmap docs, clippy clean.
+Soak: PASS 56 rounds 300s, peak RSS 45MB, growth 0MB - data safe, no leak.
+Clippy: workspace clean, duplicate-PK InsertMany test PASS.
+MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-request sessions, M3 unique TEXT many NULL, M7 InsertMany, M8 crash recovery. Baki: S8 UPSERT D1 in-progress, S3 partial unique nahi, S4 composite secondary confirm karna hai, S5 FK app-enforced, M10 70+ tables boot cost check baki.
+

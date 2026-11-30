@@ -81,3 +81,13 @@ All results are observations from a small number of runs, not guarantees. Every 
 - After recovery, WAL growth was about 7 KB per insert in one observed run (full page images; reason not investigated). Large DELETEs write about 6 KB of WAL per row.
 - `write_mark_real` A/B was inconclusive (noise); no speed-up is claimed.
 - tmpfs and real-disk numbers are not comparable; see the README benchmarks for conditions.
+
+## 2026-11-30 - Confirmed Limits
+- Max inline row / BYTES: 256 KiB inline, streaming BLOB up to 128 MiB configurable - M1 satisfied for E2EE envelopes 1-64 KB.
+- Concurrency: per-request sessions required under Tokio, do not share one session across tasks. Single-node, Linux only, umask 077.
+- Unique: many NULLs allowed, concurrent NULL unique writers serialize.
+- Transactions: BEGIN/COMMIT/ROLLBACK + statement atomicity, SAVEPOINT not yet supported.
+- UPSERT: ON CONFLICT not yet in parser, D1 in-progress - use InsertMany + app-side conflict handling till then.
+- Indexes: secondary + composite PK supported, composite secondary + LIKE prefix range to be confirmed.
+- FK / partial unique / ENUM / native UUID: not enforced in engine, app-enforced via TEXT + checks.
+
