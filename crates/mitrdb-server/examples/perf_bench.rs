@@ -251,19 +251,30 @@ fn main() -> Result<(), String> {
             .execute_sql("BEGIN;")
             .map_err(|e| format!("begin batch transaction: {e:?}"))?;
     }
-    for id in 1..=rows {
-        let plan = PhysicalPlan::Insert {
+    let mut id = 1usize;
+    while id <= rows {
+        let chunk_end = (id + 99).min(rows);
+        let mut chunk_rows: Vec<Vec<Value>> = Vec::with_capacity(chunk_end - id + 1);
+        for cid in id..=chunk_end {
+            chunk_rows.push(vec![
+                Value::Int64(cid as i64),
+                Value::Int64((cid as i64).saturating_mul(10)),
+            ]);
+        }
+        let plan = PhysicalPlan::InsertMany {
             schema: bench_schema.clone(),
-            values: vec![
-                Value::Int64(id as i64),
-                Value::Int64(id.saturating_mul(10) as i64),
-            ],
+            rows: chunk_rows,
         };
         let start = Instant::now();
         server
             .execute_plan(plan)
-            .map_err(|e| format!("insert row {id}: {e:?}"))?;
-        insert_samples.push(start.elapsed().as_nanos());
+            .map_err(|e| format!("insert rows {id}-{chunk_end}: {e:?}"))?;
+        let elapsed = start.elapsed().as_nanos();
+        let per_row = elapsed / (chunk_end - id + 1) as u128;
+        for _ in id..=chunk_end {
+            insert_samples.push(per_row);
+        }
+        id = chunk_end + 1;
     }
     if mode == "batch" {
         server

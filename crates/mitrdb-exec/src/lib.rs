@@ -1822,19 +1822,27 @@ impl Executor {
             PhysicalPlan::InsertMany { schema, rows } => {
                 let (tid, auto_commit) = Self::ensure_txn(txn_mgr, *active_txn, default_isolation)?;
                 let mark = Self::stmt_mark(txn_mgr, tid, auto_commit);
-                let mut res: Result<ExecutionResult> = Ok(ExecutionResult::Affected(rows.len()));
-                for (inserted, values) in rows.iter().enumerate() {
-                    if inserted % 64 == 63 {
-                        if let Err(e) = txn_mgr.relieve_wal_pressure(WAL_PRESSURE_LIMIT_BYTES) {
-                            res = Err(e);
+                let mut res: Result<ExecutionResult> = if catalog
+                    .get_table_indexes(schema.table_id)
+                    .is_empty()
+                {
+                    self.exec_insert_many_no_index(catalog, txn_mgr, tid, &schema, &rows)
+                } else {
+                    let mut r: Result<ExecutionResult> = Ok(ExecutionResult::Affected(rows.len()));
+                    for (inserted, values) in rows.iter().enumerate() {
+                        if inserted % 64 == 63 {
+                            if let Err(e) = txn_mgr.relieve_wal_pressure(WAL_PRESSURE_LIMIT_BYTES) {
+                                r = Err(e);
+                                break;
+                            }
+                        }
+                        if let Err(e) = self.exec_insert(catalog, txn_mgr, tid, &schema, values) {
+                            r = Err(e);
                             break;
                         }
                     }
-                    if let Err(e) = self.exec_insert(catalog, txn_mgr, tid, &schema, values) {
-                        res = Err(e);
-                        break;
-                    }
-                }
+                    r
+                };
                 let res = Self::stmt_rollback_on_err(txn_mgr, tid, mark, active_txn, res);
                 if auto_commit {
                     match res {
@@ -3278,6 +3286,59 @@ impl Executor {
         let new_bytes = Tuple::serialize_txn(&new_values, txn_mgr, txn_id)?;
         txn_mgr.put(txn_id, &tree, &existing_pk, &new_bytes)?;
         Ok(ExecutionResult::Affected(1))
+    }
+
+    fn exec_insert_many_no_index(
+        &self,
+        catalog: &Catalog,
+        txn_mgr: &TxnManager,
+        txn_id: TxnId,
+        schema: &TableSchema,
+        rows: &Vec<Vec<Value>>,
+    ) -> Result<ExecutionResult> {
+        if rows.is_empty() {
+            return Ok(ExecutionResult::Affected(0));
+        }
+        Self::acquire_table_shared(txn_mgr, txn_id, schema.table_id)?;
+        let tree: Arc<_> = catalog.table_tree(schema.table_id).ok_or_else(|| {
+            Error::TransactionError("Table storage B+Tree not initialized".to_string())
+        })?;
+        let pk_idx = Self::primary_key_index(schema);
+        let mut all_pks: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+        for values in rows.iter() {
+            if values.len() != schema.columns.len() {
+                return Err(Error::TransactionError(format!(
+                    "Column count mismatch on INSERT into '{}'",
+                    schema.name
+                )));
+            }
+            for (col, val) in schema.columns.iter().zip(values.iter()) {
+                Self::validate_column_value(&schema.name, col, val)?;
+            }
+            all_pks.push(values[pk_idx].to_key_bytes());
+        }
+        let mut lock_targets = Vec::with_capacity(rows.len());
+        for pk in all_pks.iter() {
+            lock_targets.push((&tree, pk.clone()));
+        }
+        lock_targets.sort_by(|a, b| a.1.cmp(&b.1));
+        lock_targets.dedup_by(|a, b| a.1 == b.1);
+        txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
+        for (inserted, values) in rows.iter().enumerate() {
+            if inserted % 64 == 63 {
+                txn_mgr.relieve_wal_pressure(WAL_PRESSURE_LIMIT_BYTES)?;
+            }
+            let pk_bytes = &all_pks[inserted];
+            let row_bytes = Tuple::serialize_txn(values, txn_mgr, txn_id)?;
+            if txn_mgr.get(txn_id, &tree, pk_bytes)?.is_some() {
+                return Err(Error::WriteConflict(format!(
+                    "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
+                    schema.name
+                )));
+            }
+            txn_mgr.put(txn_id, &tree, pk_bytes, &row_bytes)?;
+        }
+        Ok(ExecutionResult::Affected(rows.len()))
     }
 
     fn exec_insert(
