@@ -2015,9 +2015,14 @@ impl TxnManager {
                 if let Some(ctx) = txns.get_mut(&txn_id) {
                     if isolation == IsolationLevel::Serializable {
                         ctx.read_ranges.push((prefix, range.clone()));
-                    }
-                    for key in &candidate_keys {
-                        ctx.read_keys.insert(Self::scoped_key(tree, key));
+                        for key in &candidate_keys {
+                            ctx.read_keys.insert(Self::scoped_key(tree, key));
+                        }
+                    } else {
+                        // Only Serializable validates the read set at commit. Keep one
+                        // prefix-only entry so tree-reference checks (drop/purge) still
+                        // see that this txn read from the tree.
+                        ctx.read_keys.insert(Self::scoped_key(tree, &[]));
                     }
                 }
             }
