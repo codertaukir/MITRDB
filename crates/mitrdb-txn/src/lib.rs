@@ -982,7 +982,7 @@ impl MvccVersionStore {
 
         let mut inspected = 0;
         for key in keys.range((start, end)) {
-            if !known.contains_key(key.as_slice()) && !target.contains(key.as_slice()) {
+            if !known.contains_key(key.as_slice()) {
                 target.insert(key.clone());
             }
             inspected += 1;
