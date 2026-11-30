@@ -951,6 +951,44 @@ impl MvccVersionStore {
         }
         inspected
     }
+
+    /// Same result as `extend_keys_in_range`, but keys already present in `known`
+    /// (the raw tree entries the caller has collected) are skipped with an O(1) hash
+    /// probe instead of an O(log n) BTreeSet probe. Anything not in `known` still
+    /// goes through the BTreeSet check, so `target` ends up identical.
+    pub fn extend_keys_in_range_known(
+        &self,
+        prefix: [u8; 8],
+        range: &KeyRange,
+        target: &mut BTreeSet<Vec<u8>>,
+        known: &HashMap<Vec<u8>, Vec<u8>>,
+    ) -> usize {
+        let Some(keys) = self.keys_by_tree.get(&prefix) else {
+            return 0;
+        };
+        if range.is_empty() {
+            return 0;
+        }
+        let start = match &range.start {
+            KeyBound::Unbounded => RangeBound::Unbounded,
+            KeyBound::Included(key) => RangeBound::Included(key.clone()),
+            KeyBound::Excluded(key) => RangeBound::Excluded(key.clone()),
+        };
+        let end = match &range.end {
+            KeyBound::Unbounded => RangeBound::Unbounded,
+            KeyBound::Included(key) => RangeBound::Included(key.clone()),
+            KeyBound::Excluded(key) => RangeBound::Excluded(key.clone()),
+        };
+
+        let mut inspected = 0;
+        for key in keys.range((start, end)) {
+            if !known.contains_key(key.as_slice()) && !target.contains(key.as_slice()) {
+                target.insert(key.clone());
+            }
+            inspected += 1;
+        }
+        inspected
+    }
 }
 
 impl Deref for MvccVersionStore {
@@ -1842,9 +1880,12 @@ impl TxnManager {
             let mvcc_index_keys_inspected = {
                 let mut inspected = 0usize;
                 for s in self.mvcc_shards.iter() {
-                    inspected += s
-                        .lock()
-                        .extend_keys_in_range(prefix, range, &mut candidate_keys);
+                    inspected += s.lock().extend_keys_in_range_known(
+                        prefix,
+                        range,
+                        &mut candidate_keys,
+                        &raw_values,
+                    );
                 }
                 GLOBAL_METRICS.record_mvcc_entries_inspected(inspected as u64);
                 inspected
