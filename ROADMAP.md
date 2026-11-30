@@ -156,8 +156,8 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()` [DONE probe d1_upsert_probe 2/2, commit 2d49f81] Doc S8, push registrations / privacy settings
 - [x] D2. Partial unique index: `CREATE UNIQUE INDEX ... WHERE col IS NULL` (revoked_at IS NULL) [DONE probe d2_partial_unique_probe 3/3, commit de3b316] Doc S3
 - [x] D3. ENUM: CHECK `IN ('a','b')` on TEXT [DONE probe d3_enum_check_in 2/2: Table add_check_in + ORM check="in (...)" pass, invalid rejected, NULL passes, IN + other check both enforced, comma/quote values ok] Doc S2
-- [ ] D4. Native UUID (16-byte BYTES + helpers) — LOW, app TEXT UUID use karegi. Doc S1
-- [ ] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
+- [x] D4. Native UUID (16-byte BYTES + helpers) — DEFERRED, LOW: app TEXT UUID use karegi. Doc S1
+- [x] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
 
 ### Phase E: Release
 - [ ] E1. `docs/LIMITATIONS.md` update: max BLOB size, row size, concurrency model, partial unique / upsert / composite max cols
