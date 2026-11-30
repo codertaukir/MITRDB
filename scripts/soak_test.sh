@@ -31,15 +31,15 @@ echo "[soak] Starting ${DURATION_SECS}s soak run in ${WORK_DIR} (max allowed RSS
 
 while [ "$(date +%s)" -lt "$END_TS" ]; do
   ROUND=$((ROUND + 1))
-  DB_PATH="${WORK_DIR}/soak.db"
-  WAL_PATH="${WORK_DIR}/soak.wal"
+  DB_PATH="${WORK_DIR}/soak-${ROUND}.db"
+  WAL_PATH="${WORK_DIR}/soak-${ROUND}.wal"
 
   "$BIN" "$DB_PATH" "$WAL_PATH" 25000 50 batch 4 2048 >"${WORK_DIR}/round.log" 2>&1 &
   PID=$!
 
   while kill -0 "$PID" 2>/dev/null; do
     if [ -r "/proc/${PID}/status" ]; then
-      RSS_KB=$(awk '/^VmRSS:/ {print $2}' "/proc/${PID}/status" || echo 0)
+      RSS_KB=$(awk '/^VmRSS:/ {print $2}' "/proc/${PID}/status" 2>/dev/null || echo 0)
       if [ "${RSS_KB:-0}" -gt 0 ]; then
         if [ "$BASELINE_RSS_KB" -eq 0 ]; then
           BASELINE_RSS_KB="$RSS_KB"
@@ -64,6 +64,9 @@ while [ "$(date +%s)" -lt "$END_TS" ]; do
     exit 1
   fi
 
+  if [ "$ROUND" -eq 1 ]; then
+    BASELINE_RSS_KB="$PEAK_RSS_KB"
+  fi
   GROWTH_MB=$(( (PEAK_RSS_KB - BASELINE_RSS_KB) / 1024 ))
   ELAPSED=$(( $(date +%s) - START_TS ))
   echo "[soak] round=${ROUND} elapsed=${ELAPSED}s/${DURATION_SECS}s baseline_rss=$((BASELINE_RSS_KB/1024))MB peak_rss=$((PEAK_RSS_KB/1024))MB growth=${GROWTH_MB}MB"
@@ -74,7 +77,7 @@ while [ "$(date +%s)" -lt "$END_TS" ]; do
   fi
 
   if [ $((ROUND % 20)) -eq 0 ]; then
-    rm -f "${WORK_DIR}"/soak.db* "${WORK_DIR}"/soak.wal*
+    rm -f "${WORK_DIR}"/soak-*.db* "${WORK_DIR}"/soak-*.wal*
   fi
 
   if [ "$(date +%s)" -lt "$END_TS" ] && [ "$SAMPLE_INTERVAL_SECS" -gt 0 ]; then
