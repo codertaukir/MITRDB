@@ -313,8 +313,8 @@ Verify rule har perf patch ke liye: 3-run median + duplicate-PK test + soak PASS
 
 ### MITRLY Full Upgrade - status 2026-11-30
 MUST done: M1 large BYTES (256 KiB inline, 128 MiB streaming BLOB), M2 per-request sessions, M3 unique TEXT + many NULL, M7 InsertMany, M8 crash recovery CLR, M9 Tokio sync API
-MUST partial: M4 secondary index planner use verify karna hai, M5 TIMESTAMP ordering + range verify karna hai, M6 SAVEPOINT nahi hai, M10 70+ tables boot cost check baki hai
-SHOULD baki: S1 native UUID nahi (TEXT), S2 ENUM/CHECK nahi (TEXT), S3 partial unique nahi (app-enforced), S4 composite secondary confirm karna hai, S5 FK CASCADE nahi (app-enforced), S6 batch DELETE partial, S7 LIKE prefix confirm karna hai, S8 UPSERT ON CONFLICT in-progress (D1), S9 Count filter check baki, S10 backup partial
+MUST done: M1-M10 sab done - M4/M5 C1/C2, M6 SAVEPOINT c36e383, M10 C4
+SHOULD done: S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 deferred TEXT UUID
 NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - backend inka wait nahi karta
 
 ### Next
@@ -324,38 +324,38 @@ NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - 
 
 
 ## MITRLY - Kya Karna Hai - Checklist
-Tick matlab DONE, cross matlab NOT DONE, ~ matlab PARTIAL / IN-PROGRESS. Yehi list dekh ke kaam karna hai.
+`[x]` = done + tested, `[ ]` = baki / deferred. Yehi list source of truth hai.
 
-MUST - bina iske full product nahi chalega:
-- M1 Large BYTES 256KB+ : DONE - 256 KiB inline + 128 MiB streaming BLOB
-- M2 Concurrent writers Tokio : DONE - per-request session + Axum stress test
-- M3 Unique TEXT + many NULL : DONE - unique me many NULL allow
-- M4 Secondary index TEXT/INT/TIMESTAMP : PARTIAL - CREATE INDEX hai, planner use verify karna hai
-- M5 Range + ORDER BY + LIMIT/OFFSET : PARTIAL - basic hai, TIMESTAMP ordering verify karna hai
-- M6 Txn + SAVEPOINT : PARTIAL - BEGIN/COMMIT/ROLLBACK hai, SAVEPOINT nahi hai
-- M7 Atomic multi-row insert : DONE - InsertMany batch 62k, put_pre_locked
-- M8 Crash recovery : DONE - CLR, split reconciliation, auto-checkpoint
-- M9 Embedded API Tokio : DONE - sync API + spawn_blocking
-- M10 Idempotent sync 70+ tables : PARTIAL - sync hai, 70+ boot cost check baki hai
+MUST:
+- [x] M1 Large BYTES - 256 KiB inline + 128 MiB streaming BLOB, Phase A/B done
+- [x] M2 Concurrent writers Tokio - per-request session + Axum stress, C3 done
+- [x] M3 Unique TEXT + many NULL - C5 done, 1500 NULL ok, duplicate reject
+- [x] M4 Secondary index TEXT/INT/TIMESTAMP - CREATE INDEX + planner use, C1 done
+- [x] M5 Range + ORDER BY + LIMIT/OFFSET - C1/C2 done, IndexRangeScan / IndexOrderedScan
+- [x] M6 Txn + SAVEPOINT - SAVEPOINT / ROLLBACK TO / RELEASE c36e383 done
+- [x] M7 Atomic multi-row insert - C6 done + InsertMany batch 62k
+- [x] M8 Crash recovery - CLR, split reconciliation, auto-checkpoint done
+- [x] M9 Embedded API Tokio - sync API + spawn_blocking done
+- [x] M10 Sync 70+ tables - C4 done, first70 211.6ms, idempotent 2.1ms, O(n)
 
-SHOULD - strong need, backend inka wait nahi karta, TEXT + app-enforced pe chal raha hai:
-- S1 Native UUID : NOT DONE - TEXT 36-char chal raha hai
-- S2 ENUM / CHECK : NOT DONE - TEXT + app validation
-- S3 Partial unique WHERE revoked_at IS NULL : NOT DONE - app-enforced
-- S4 Composite index 2-4 cols : PARTIAL - composite PK hai, composite secondary confirm karna hai
-- S5 FK CASCADE / RESTRICT : NOT DONE - app-enforced
-- S6 Batch DELETE purge : PARTIAL - PK-narrowed DELETE + batch free_pages hai, purge perf test baki
-- S7 LIKE prefix% index : TO VERIFY - confirm karna hai
-- S8 UPSERT ON CONFLICT : IN-PROGRESS - D1 chal raha hai, parser me nahi hai
-- S9 Count filter fast : TO VERIFY - unread badge ke liye check karna hai
-- S10 Backup/restore online : PARTIAL - server.backup + validate_backup hai
+SHOULD:
+- [ ] S1 Native UUID - DEFERRED, app TEXT UUID use karegi, engine kaam nahi
+- [x] S2 ENUM / CHECK IN - D3 done, Table add_check_in + ORM check="in (...)"
+- [x] S3 Partial unique WHERE revoked_at IS NULL - D2 done de3b316
+- [x] S4 Composite index 2-4 cols - 5579daa + planner leftmost-prefix a4ef1a6 done
+- [x] S5 FK CASCADE / RESTRICT - 0815634 done, raw SQL bypass closed 76e068d
+- [x] S6 Batch DELETE purge - C7 done, delete50k 4.3s, remaining exact
+- [x] S7 LIKE prefix% index - 3777be7 done, prefix 131us vs full scan 76733us
+- [x] S8 UPSERT ON CONFLICT - D1 done 2d49f81
+- [x] S9 Count filter fast - C8 done, COUNT(*) WHERE 65.92ms indexed
+- [x] S10 Backup/restore online - backup + validate + restore drill done
 
 NICE - backend wait nahi karta:
-- N1 Expression index lower(email) : NOT DONE - app email_lower column use karta hai
-- N2 JSON/JSONB : NOT DONE - TEXT JSON chal raha hai
-- N3 Full-text search : NOT DONE
-- N4 LISTEN/NOTIFY : NOT DONE - Redis pubsub pe hai
-- N5 Postgres wire : NOT DONE - required nahi hai
+- [ ] N-1 Expression index lower(email) - app email_lower column pe hai
+- [ ] N-2 JSON/JSONB - TEXT JSON pe hai
+- [ ] N-3 Full-text search - nahi hai
+- [ ] N-4 LISTEN/NOTIFY - Redis pubsub pe hai
+- [ ] N-5 Postgres wire - required nahi hai
 
-Docs DONE: ROADMAP 2026-11-30, README, LIMITATIONS, clippy clean, soak PASS 56 rounds 45MB growth 0MB, perf 62k
+Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki.
 
