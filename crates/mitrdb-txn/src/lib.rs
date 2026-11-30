@@ -2248,16 +2248,14 @@ impl TxnManager {
             });
             ctx.last_lsn
         };
-        Ok(
-            mitrdb_storage::BlobWriter::new(
-                bpm.clone(),
-                self.wal.clone(),
-                txn_id,
-                start_lsn,
-                max_len,
-            )
-            .with_tracker(tracker),
+        Ok(mitrdb_storage::BlobWriter::new(
+            bpm.clone(),
+            self.wal.clone(),
+            txn_id,
+            start_lsn,
+            max_len,
         )
+        .with_tracker(tracker))
     }
 
     /// Flush the last page and return the descriptor. Errors if the transaction logged
@@ -2271,9 +2269,9 @@ impl TxnManager {
         let result = writer.finish_descriptor();
         let end_lsn = writer.last_lsn();
         let mut txns = self.txn_shard(txn_id).lock();
-        let ctx = txns.get_mut(&txn_id).ok_or_else(|| {
-            Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
-        })?;
+        let ctx = txns
+            .get_mut(&txn_id)
+            .ok_or_else(|| Error::TransactionError(format!("Unknown transaction ID {}", txn_id)))?;
         if end_lsn != start_lsn {
             if ctx.last_lsn != start_lsn {
                 return Err(Error::TransactionError(

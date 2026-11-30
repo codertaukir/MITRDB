@@ -110,7 +110,8 @@ fn test_scans_never_leak_aborted_writer_keys() {
         thread::spawn(move || {
             bar.wait();
             while !stop.load(Ordering::Relaxed) {
-                let _ = tm.vacuum();
+                let rep = tm.vacuum();
+                assert!(rep.horizon_ts > 0);
                 thread::yield_now();
             }
         })

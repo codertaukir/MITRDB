@@ -9,7 +9,10 @@ fn rows(server: &Server, sql: &str) -> usize {
 }
 
 fn sync_one(server: &Server, name: &str) -> Vec<String> {
-    server.table(name).sync("id int primary key, name text, val int").unwrap()
+    server
+        .table(name)
+        .sync("id int primary key, name text, val int")
+        .unwrap()
 }
 
 #[test]
@@ -39,13 +42,20 @@ fn c4_sync_boot_70_tables() {
     let start = Instant::now();
     for i in 0..70 {
         let name = format!("c4_t{i:03}");
-        assert!(sync_one(&server, &name).is_empty(), "re-run must be no-op {name}");
+        assert!(
+            sync_one(&server, &name).is_empty(),
+            "re-run must be no-op {name}"
+        );
     }
     let second70_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     for i in 0..70 {
         let name = format!("c4_t{i:03}");
-        assert_eq!(rows(&server, &format!("SELECT * FROM {name}")), 1, "data kept {name}");
+        assert_eq!(
+            rows(&server, &format!("SELECT * FROM {name}")),
+            1,
+            "data kept {name}"
+        );
     }
 
     // 3. Single-table cost jab 70 tables hai

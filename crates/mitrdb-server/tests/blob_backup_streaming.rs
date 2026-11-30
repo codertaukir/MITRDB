@@ -1,16 +1,20 @@
-use std::path::PathBuf;
 use mitrdb_server::Server;
+use std::path::PathBuf;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("mitrdb_a8_{}_{}", std::process::id(), tag));
-    let _ = std::fs::remove_dir_all(&p); std::fs::create_dir_all(&p).unwrap(); p
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
 }
 // offset-independent pattern — chunk ko bina poora blob banaye regenerate kar sakte hain
 fn chunk_at(offset: u64, len: usize) -> Vec<u8> {
-    (0..len).map(|i| {
-        let o = offset + i as u64;
-        ((o.wrapping_mul(2654435761) >> 24) as u8) ^ ((o >> 8) as u8)
-    }).collect()
+    (0..len)
+        .map(|i| {
+            let o = offset + i as u64;
+            ((o.wrapping_mul(2654435761) >> 24) as u8) ^ ((o >> 8) as u8)
+        })
+        .collect()
 }
 const TOTAL: u64 = 5_000_000;
 const CHUNK: usize = 64 * 1024;
@@ -18,8 +22,10 @@ const CHUNK: usize = 64 * 1024;
 #[test]
 fn backup_restore_multimb_blob_chain_streaming() {
     let dir = temp_dir("stream");
-    let db = dir.join("t.db"); let wal = dir.join("t.wal");
-    let backup_dir = dir.join("backup"); let restored_dir = dir.join("restored");
+    let db = dir.join("t.db");
+    let wal = dir.join("t.wal");
+    let backup_dir = dir.join("backup");
+    let restored_dir = dir.join("restored");
 
     // 1) Write 5MB blob in 64KB chunks — never hold full blob
     let desc = {
@@ -57,13 +63,20 @@ fn backup_restore_multimb_blob_chain_streaming() {
         let n = CHUNK.min((TOTAL - off) as usize);
         let got = rs.read_blob_range(sess, off, n).unwrap();
         assert_eq!(got.len(), n, "short read at offset {off}");
-        assert_eq!(got, chunk_at(off, n), "chain corrupted at offset {off} after restore");
+        assert_eq!(
+            got,
+            chunk_at(off, n),
+            "chain corrupted at offset {off} after restore"
+        );
         checked += n as u64;
         off += n as u64;
     }
     assert_eq!(checked, TOTAL);
     // boundary: last byte + one-past-end
-    assert_eq!(rs.read_blob_range(sess, TOTAL - 1, 1).unwrap(), chunk_at(TOTAL - 1, 1));
+    assert_eq!(
+        rs.read_blob_range(sess, TOTAL - 1, 1).unwrap(),
+        chunk_at(TOTAL - 1, 1)
+    );
     assert!(rs.read_blob_range(sess, TOTAL, 1).unwrap().is_empty());
     rs.close_session(sess).unwrap();
     let _ = std::fs::remove_dir_all(dir);

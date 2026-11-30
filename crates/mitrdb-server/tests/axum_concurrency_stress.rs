@@ -1,4 +1,4 @@
-use mitrdb_server::{ExecutionResult, Server, SessionId, val};
+use mitrdb_server::{ExecutionResult, Server, SessionId, Value, val};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
@@ -54,22 +54,22 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() {
+fn axum_style_pooled_sessions_parameterized_joins_pagination_and_overflow() {
     let dir = temp_dir("axum_stress");
-    let (srv, _) = Server::open(dir.join("t.db"), dir.join("t.wal"), 256).unwrap();
+    let (srv, _) = Server::open(dir.join("t.db"), dir.join("t.wal"), 512).unwrap();
     let srv = Arc::new(srv);
 
     srv.execute_sql("CREATE TABLE tenants (id INT PRIMARY KEY, plan TEXT NOT NULL)")
         .unwrap();
     srv.execute_sql(
-        "CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT NOT NULL, amount INT NOT NULL, status TEXT NOT NULL)",
+        "CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT NOT NULL, amount INT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL)",
     )
     .unwrap();
     srv.execute_sql("CREATE INDEX idx_orders_tenant ON orders (tenant_id)")
         .unwrap();
 
-    // Seed 16 tenants (one per worker)
-    for w in 0..16i64 {
+    let workers = 24usize;
+    for w in 0..workers as i64 {
         srv.execute_sql_params(
             "INSERT INTO tenants VALUES ($1, $2)",
             &[val(w + 1), val(if w % 2 == 0 { "pro" } else { "starter" })],
@@ -78,9 +78,8 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() 
     }
 
     let m_before = srv.metrics_snapshot();
-    let pool = Arc::new(SessionPool::new(Arc::clone(&srv), 16));
-    let workers = 16usize;
-    let ops_per_worker = 30i64;
+    let pool = Arc::new(SessionPool::new(Arc::clone(&srv), workers));
+    let ops_per_worker = 20i64;
     let barrier = Arc::new(Barrier::new(workers));
 
     let mut handles = Vec::with_capacity(workers);
@@ -96,27 +95,60 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() 
                 let sid = pool.checkout();
                 let order_id = tenant_id * 10_000 + i;
 
-                // Simulate an Axum POST/PUT/GET request lifecycle on a pooled session
+                let payload_len = match i % 4 {
+                    0 => 8 * 1024,
+                    1 => 16 * 1024,
+                    2 => 10 * 1024,
+                    _ => 512,
+                };
+                let marker = format!("w{tenant_id}_op{i}_");
+                let mut payload = marker.repeat((payload_len / marker.len()) + 1);
+                payload.truncate(payload_len);
+
                 srv.execute_in_session(sid, "BEGIN").unwrap();
-                srv.execute_sql_params_in_session(
-                    sid,
-                    "INSERT INTO orders VALUES ($1, $2, $3, $4)",
-                    &[val(order_id), val(tenant_id), val(100 + i), val("pending")],
-                )
-                .unwrap();
-                srv.execute_sql_params_in_session(
-                    sid,
-                    "UPDATE orders SET status = $1, amount = amount + $2 WHERE id = $3",
-                    &[val("paid"), val(50), val(order_id)],
-                )
-                .unwrap();
+                if i % 2 == 0 {
+                    srv.session_table(sid, "orders")
+                        .insert(&[
+                            ("id", val(order_id)),
+                            ("tenant_id", val(tenant_id)),
+                            ("amount", val(100 + i)),
+                            ("status", val("pending")),
+                            ("payload", val(payload.clone())),
+                        ])
+                        .unwrap();
+                    srv.session_table(sid, "orders")
+                        .update()
+                        .set("status", val("paid"))
+                        .set("amount", val(150 + i))
+                        .filter("id", "=", val(order_id))
+                        .run()
+                        .unwrap();
+                } else {
+                    srv.execute_sql_params_in_session(
+                        sid,
+                        "INSERT INTO orders VALUES ($1, $2, $3, $4, $5)",
+                        &[
+                            val(order_id),
+                            val(tenant_id),
+                            val(100 + i),
+                            val("pending"),
+                            val(payload.clone()),
+                        ],
+                    )
+                    .unwrap();
+                    srv.execute_sql_params_in_session(
+                        sid,
+                        "UPDATE orders SET status = $1, amount = amount + $2 WHERE id = $3",
+                        &[val("paid"), val(50), val(order_id)],
+                    )
+                    .unwrap();
+                }
                 srv.execute_in_session(sid, "COMMIT").unwrap();
 
-                // Read path: parameterized JOIN + LIMIT $1 OFFSET $2 using AST cache
                 let res = srv
                     .execute_sql_params_in_session(
                         sid,
-                        "SELECT orders.id, tenants.plan, orders.amount FROM orders JOIN tenants ON orders.tenant_id = tenants.id WHERE orders.tenant_id = $1 ORDER BY orders.id DESC LIMIT $2 OFFSET $3",
+                        "SELECT orders.id, tenants.plan, orders.amount, orders.payload FROM orders JOIN tenants ON orders.tenant_id = tenants.id WHERE orders.tenant_id = $1 ORDER BY orders.id DESC LIMIT $2 OFFSET $3",
                         &[val(tenant_id), val(5), val(0)],
                     )
                     .unwrap();
@@ -126,6 +158,7 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() 
                         assert_eq!(rows.len(), expected_len);
                         assert_eq!(rows[0][0], val(order_id));
                         assert_eq!(rows[0][2], val(150 + i));
+                        assert_eq!(rows[0][3], Value::Text(payload));
                     }
                     other => panic!("unexpected result: {other:?}"),
                 }
@@ -151,7 +184,6 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() 
     let total_rows = srv.table("orders").count().unwrap();
     assert_eq!(total_rows, (workers as i64 * ops_per_worker) as usize);
 
-    // Verify paginated query across all committed rows with LIMIT $1 OFFSET $2
     let page = srv
         .execute_sql_params(
             "SELECT id, amount FROM orders ORDER BY id ASC LIMIT $1 OFFSET $2",
@@ -163,6 +195,8 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_group_commit() 
         other => panic!("unexpected result: {other:?}"),
     }
 
+    let rep = srv.vacuum();
+    assert!(rep.horizon_ts > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -177,8 +211,7 @@ fn serializable_isolation_under_concurrent_session_contention() {
     srv.execute_sql_params("INSERT INTO accounts VALUES ($1, $2)", &[val(1), val(1000)])
         .unwrap();
 
-    // 12 concurrent workers decrementing the same hot account row with optimistic retry on serialization conflict
-    let workers = 12usize;
+    let workers = 16usize;
     let barrier = Arc::new(Barrier::new(workers));
     let mut handles = Vec::with_capacity(workers);
 

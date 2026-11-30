@@ -16,12 +16,17 @@ fn open(tag: &str) -> Server {
 }
 
 #[test]
-fn small_and_16kb_blob_round_trips() {
+fn blob_256kb_plus_round_trips() {
     let server = open("small");
     let t = server.table("files");
     t.sync("id int primary key, data bytes").unwrap();
-    for (id, size) in [(1, 2048usize), (2, 3900), (3, 8 * 1024), (4, 16 * 1024)] {
-        let blob: Vec<u8> = (0..size).map(|i| ((i * 31 + id as usize) & 0xff) as u8).collect();
+    for (id, size) in [
+        (1, 256 * 1024),
+        (2, mitrdb_storage::MAX_OVERFLOW_PAYLOAD_BYTES),
+    ] {
+        let blob: Vec<u8> = (0..size)
+            .map(|i| ((i * 31 + id as usize) & 0xff) as u8)
+            .collect();
         t.insert(&[("id", val(id)), ("data", val(blob.clone()))])
             .unwrap();
         let r = t.find().filter("id", "=", val(id)).run().unwrap();
@@ -34,7 +39,12 @@ fn huge_blob_is_refused_without_crash() {
     let server = open("huge");
     let t = server.table("files");
     t.sync("id int primary key, data bytes").unwrap();
-    for n in [16 * 1024 + 1, 100 * 1024, 1024 * 1024, 10 * 1024 * 1024] {
+    for n in [
+        mitrdb_storage::MAX_OVERFLOW_PAYLOAD_BYTES + 1,
+        512 * 1024,
+        1024 * 1024,
+        10 * 1024 * 1024,
+    ] {
         let res = t.insert(&[("id", val(1)), ("data", val(vec![7u8; n]))]);
         assert!(res.is_err(), "{n} bytes should be refused");
     }

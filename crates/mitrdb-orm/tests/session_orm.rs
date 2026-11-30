@@ -69,12 +69,12 @@ fn session_orm_typed_crud_relations_and_isolation() {
 
     let posts = orm2.has_many(Article::author_id, aid).unwrap();
     assert_eq!(posts.len(), 4);
-    assert_eq!(orm2.belongs_to::<Author, i64>(posts[0].author_id).unwrap(), Some(author));
+    assert_eq!(
+        orm2.belongs_to::<Author, i64>(posts[0].author_id).unwrap(),
+        Some(author)
+    );
 
-    let page1 = orm2
-        .all::<Article>()
-        .page_after(Article::id, 0, 2)
-        .unwrap();
+    let page1 = orm2.all::<Article>().page_after(Article::id, 0, 2).unwrap();
     assert_eq!(page1.len(), 2);
     let page2 = orm2
         .all::<Article>()

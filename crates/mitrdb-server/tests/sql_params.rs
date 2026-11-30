@@ -213,7 +213,10 @@ fn execute_sql_params_in_session_and_cached_ast_across_ddl() {
     // Run repeated parameterized SELECT before and after CREATE INDEX to verify AST cache + fresh planning
     let q = "SELECT title FROM items WHERE grp = $1 ORDER BY id DESC LIMIT $2";
     for _ in 0..3 {
-        match s.execute_sql_params_in_session(sid, q, &[val(10), val(1)]).unwrap() {
+        match s
+            .execute_sql_params_in_session(sid, q, &[val(10), val(1)])
+            .unwrap()
+        {
             ExecutionResult::Rows { rows, .. } => {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0][0], val("second"));
@@ -222,8 +225,12 @@ fn execute_sql_params_in_session_and_cached_ast_across_ddl() {
         }
     }
 
-    s.execute_sql("CREATE INDEX idx_items_grp ON items (grp)").unwrap();
-    match s.execute_sql_params_in_session(sid, q, &[val(10), val(2)]).unwrap() {
+    s.execute_sql("CREATE INDEX idx_items_grp ON items (grp)")
+        .unwrap();
+    match s
+        .execute_sql_params_in_session(sid, q, &[val(10), val(2)])
+        .unwrap()
+    {
         ExecutionResult::Rows { rows, .. } => {
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0][0], val("second"));

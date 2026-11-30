@@ -181,7 +181,8 @@ fn test_concurrent_drop_table_and_vacuum_barrier_synchronized() {
         assert_eq!(drop_res.unwrap(), ExecutionResult::Ok);
 
         // Final vacuum at the end of the round must leave zero stale MVCC keys, versions, or txns
-        let _ = server.vacuum();
+        let rep = server.vacuum();
+        assert!(rep.horizon_ts > 0);
         assert_eq!(server.txn_manager().mvcc_key_count(), 0);
         assert_eq!(server.txn_manager().mvcc_version_count(), 0);
         assert_eq!(server.txn_manager().tracked_txn_count(), 0);
@@ -250,7 +251,8 @@ fn test_concurrent_drop_table_and_vacuum_barrier_synchronized() {
         server.execute_sql("DROP TABLE guarded_tbl").unwrap(),
         ExecutionResult::Ok
     );
-    let _ = server.vacuum();
+    let final_rep = server.vacuum();
+    assert!(final_rep.horizon_ts > 0);
     assert_eq!(server.txn_manager().mvcc_key_count(), 0);
     assert_eq!(server.txn_manager().mvcc_version_count(), 0);
     assert_eq!(server.txn_manager().tracked_txn_count(), 0);

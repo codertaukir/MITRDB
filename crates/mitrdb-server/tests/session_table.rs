@@ -28,9 +28,7 @@ fn session_table_isolation_fk_cascade_and_rollback() {
     s.table("members")
         .add_foreign_key_on("org_id", "orgs", "id", true)
         .unwrap();
-    s.table("members")
-        .add_check("score", ">=", val(0))
-        .unwrap();
+    s.table("members").add_check("score", ">=", val(0)).unwrap();
     s.table("members")
         .set_default("role", val("viewer"))
         .unwrap();

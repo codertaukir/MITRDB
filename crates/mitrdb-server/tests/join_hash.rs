@@ -125,15 +125,24 @@ fn index_assisted_join_pk_and_secondary_index_with_pushdown() {
 
     s.execute_sql("CREATE TABLE users (id INT PRIMARY KEY, org INT, active INT, name TEXT)")
         .unwrap();
-    s.execute_sql("CREATE INDEX idx_users_org ON users (org)").unwrap();
-    s.execute_sql("CREATE TABLE msgs (id INT PRIMARY KEY, room INT, user_id INT, org INT, body TEXT)")
+    s.execute_sql("CREATE INDEX idx_users_org ON users (org)")
         .unwrap();
+    s.execute_sql(
+        "CREATE TABLE msgs (id INT PRIMARY KEY, room INT, user_id INT, org INT, body TEXT)",
+    )
+    .unwrap();
 
     // Populate 400 users so outer query with <= 256 distinct keys exercises index-lookup join
     for chunk in (1..=400i64).collect::<Vec<_>>().chunks(100) {
         let vals: Vec<String> = chunk
             .iter()
-            .map(|id| format!("({id}, {}, {}, 'u{id}')", id % 50, if id % 2 == 0 { 1 } else { 0 }))
+            .map(|id| {
+                format!(
+                    "({id}, {}, {}, 'u{id}')",
+                    id % 50,
+                    if id % 2 == 0 { 1 } else { 0 }
+                )
+            })
             .collect();
         s.execute_sql(&format!("INSERT INTO users VALUES {}", vals.join(",")))
             .unwrap();

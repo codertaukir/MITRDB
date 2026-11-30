@@ -72,10 +72,15 @@ fn d1_upsert_sql_probe() {
     let data = base.join("db");
     let wal = base.join("wal");
     let (srv, _) = Server::open(data, wal, 32).unwrap();
-    srv.execute_sql("CREATE TABLE users (id int primary key, name text, email text)").unwrap();
-    srv.execute_sql("INSERT INTO users (id, name, email) VALUES (1, 'A', 'a@x')").unwrap();
+    srv.execute_sql("CREATE TABLE users (id int primary key, name text, email text)")
+        .unwrap();
+    srv.execute_sql("INSERT INTO users (id, name, email) VALUES (1, 'A', 'a@x')")
+        .unwrap();
     // DO NOTHING - row same rehni chahiye, error nahi aana chahiye
-    srv.execute_sql("INSERT INTO users (id, name, email) VALUES (1, 'B', 'b@x') ON CONFLICT (id) DO NOTHING").unwrap();
+    srv.execute_sql(
+        "INSERT INTO users (id, name, email) VALUES (1, 'B', 'b@x') ON CONFLICT (id) DO NOTHING",
+    )
+    .unwrap();
     // DO UPDATE - name/email B wale hone chahiye
     srv.execute_sql("INSERT INTO users (id, name, email) VALUES (1, 'B', 'b@x') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email").unwrap();
     // naya row - insert hona chahiye

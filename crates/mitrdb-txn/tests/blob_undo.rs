@@ -32,7 +32,12 @@ fn setup(tag: &str) -> Env {
     let tree = Arc::new(BPlusTree::create(bpm.clone(), Some(wal.clone()), 4).unwrap());
     bpm.flush_all().unwrap();
     let mgr = TxnManager::with_storage(wal, bpm.clone());
-    Env { dir, bpm, tree, mgr }
+    Env {
+        dir,
+        bpm,
+        tree,
+        mgr,
+    }
 }
 
 fn pattern(n: usize, seed: u64) -> Vec<u8> {
@@ -155,7 +160,8 @@ fn interleaved_txn_activity_is_rejected_and_pages_are_still_freed() {
     let txn = env.mgr.begin().unwrap();
     let mut w = env.mgr.begin_blob_write(txn, u64::MAX).unwrap();
     // exact multiple of the page capacity: every page is flushed before finish
-    w.write_all(&pattern(8 * OVERFLOW_CHUNK_CAPACITY, 6)).unwrap();
+    w.write_all(&pattern(8 * OVERFLOW_CHUNK_CAPACITY, 6))
+        .unwrap();
     let pages = w.pages().to_vec();
     assert_eq!(pages.len(), 8);
     env.mgr.put(txn, &env.tree, b"k1", b"v1").unwrap(); // logs another record

@@ -38,7 +38,8 @@ fn inline_threshold_and_16kb_overflow_roundtrip() {
     let (server, _) = Server::open(&db_path, &wal_path, 128).unwrap();
 
     let t = server.table("messages");
-    t.sync("id int primary key, body text, attachment bytes").unwrap();
+    t.sync("id int primary key, body text, attachment bytes")
+        .unwrap();
 
     // 1) <= 2048 bytes per field and <= 3800B total stays 100% inline (zero overflow pages allocated)
     let inline_txt = "a".repeat(2048);
@@ -88,7 +89,10 @@ fn inline_threshold_and_16kb_overflow_roundtrip() {
     let err = t
         .insert(&[
             ("id", val(5)),
-            ("body", val("x".repeat(16 * 1024 + 300))),
+            (
+                "body",
+                val("x".repeat(mitrdb_storage::MAX_OVERFLOW_PAYLOAD_BYTES + 300)),
+            ),
             ("attachment", val(Value::Null)),
         ])
         .unwrap_err();

@@ -525,7 +525,8 @@ fn test_concurrent_vacuum_reads_writes_and_tree_reference_checks() {
     }
 
     // Final vacuum after all threads finish must reclaim all MVCC versions and txn contexts
-    let _ = txn_mgr.vacuum();
+    let final_rep = txn_mgr.vacuum();
+    assert!(final_rep.horizon_ts > 0);
     assert_eq!(txn_mgr.active_txn_count(), 0);
     assert_eq!(txn_mgr.mvcc_key_count(), 0);
     assert_eq!(txn_mgr.mvcc_version_count(), 0);
@@ -660,7 +661,8 @@ fn test_abort_rollback_failure_protects_state_from_vacuum_and_recovers() {
         let t_base = txn_mgr.begin().unwrap();
         txn_mgr.put(t_base, &tree, b"k1", b"v_committed").unwrap();
         txn_mgr.commit(t_base).unwrap();
-        let _ = txn_mgr.vacuum();
+        let final_rep = txn_mgr.vacuum();
+        assert!(final_rep.horizon_ts > 0);
 
         // 2. Start t_abort and overwrite k1 -> v_uncommitted
         let t_abort = txn_mgr.begin().unwrap();
