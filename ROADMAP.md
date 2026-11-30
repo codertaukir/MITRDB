@@ -350,12 +350,5 @@ SHOULD:
 - [x] S9 Count filter fast - C8 done, COUNT(*) WHERE 65.92ms indexed
 - [x] S10 Backup/restore online - backup + validate + restore drill done
 
-NICE - backend wait nahi karta:
-- [ ] N-1 Expression index lower(email) - app email_lower column pe hai
-- [ ] N-2 JSON/JSONB - TEXT JSON pe hai
-- [ ] N-3 Full-text search - nahi hai
-- [ ] N-4 LISTEN/NOTIFY - Redis pubsub pe hai
-- [ ] N-5 Postgres wire - NOT NEEDED, nahi karna hai - MITRDB ka apna TCP + embedded API hi chalega
-
-Result: MUST 10/10 done - kisi bhi backend ke liye, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki - ye backend / NOT NEEDED wale hain, DB ka kaam nahi hai.
+Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred. Sirf DB ka kaam hai.
 
