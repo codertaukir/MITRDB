@@ -1,14 +1,14 @@
 use mitrdb_common::{Error, INVALID_LSN, Lsn, PAGE_HEADER_SIZE, PAGE_SIZE, PageId, Result, TxnId};
 
+use crate::btree::NODE_KIND_FREE;
 use crate::buffer_pool::BufferPoolManager;
 use crate::crc32c;
-use crate::btree::NODE_KIND_FREE;
 use crate::page::{PAGE_FLAG_FREE, PAGE_TYPE_OVERFLOW, PAGE_TYPE_RAW};
 use crate::wal::{LogRecord, WalManager};
 
 pub const NODE_KIND_OVERFLOW: u8 = 4;
 pub const INLINE_BLOB_MAX_BYTES: usize = 2048;
-pub const MAX_OVERFLOW_PAYLOAD_BYTES: usize = 16 * 1024;
+pub const MAX_OVERFLOW_PAYLOAD_BYTES: usize = 256 * 1024 + 1;
 pub const OVERFLOW_DESCRIPTOR_LEN: usize = 16;
 pub const MAX_INLINE_TUPLE_BYTES: usize = 3800;
 
@@ -27,7 +27,7 @@ pub const OVERFLOW_DESCRIPTOR_V2_LEN: usize = 20;
 
 const OVERFLOW_PAGE_HEADER_LEN: usize = 8;
 pub const OVERFLOW_CHUNK_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE - OVERFLOW_PAGE_HEADER_LEN;
-const MAX_OVERFLOW_CHAIN_PAGES: usize = 16;
+const MAX_OVERFLOW_CHAIN_PAGES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverflowDescriptor {
@@ -122,31 +122,21 @@ pub fn write_overflow_chain(
     }
 
     let chunks: Vec<&[u8]> = payload.chunks(OVERFLOW_CHUNK_CAPACITY).collect();
-    let mut pids = Vec::with_capacity(chunks.len());
-    for _ in 0..chunks.len() {
-        match bpm.new_page(PAGE_TYPE_OVERFLOW) {
-            Ok((pid, _)) => pids.push(pid),
+    let body_len = PAGE_SIZE - PAGE_HEADER_SIZE;
+    let zero_undo = vec![0u8; body_len];
+    let mut next_pid: PageId = 0;
+    let mut written_pids: Vec<PageId> = Vec::with_capacity(chunks.len());
+
+    for chunk in chunks.into_iter().rev() {
+        let (pid, _) = match bpm.new_page(PAGE_TYPE_OVERFLOW) {
+            Ok(res) => res,
             Err(e) => {
-                for &alloc_pid in pids.iter().rev() {
-                    let _ = bpm.unpin_page(alloc_pid, false);
-                    let _ = bpm.free_page(alloc_pid);
+                for &wpid in written_pids.iter().rev() {
+                    let _ = bpm.free_page(wpid);
                 }
                 return Err(e);
             }
-        }
-    }
-
-    let body_len = PAGE_SIZE - PAGE_HEADER_SIZE;
-    let zero_undo = vec![0u8; body_len];
-
-    for idx in (0..chunks.len()).rev() {
-        let pid = pids[idx];
-        let next_pid: PageId = if idx + 1 < pids.len() {
-            pids[idx + 1]
-        } else {
-            0
         };
-        let chunk = chunks[idx];
 
         let mut redo_body = vec![0u8; body_len];
         redo_body[0] = NODE_KIND_OVERFLOW;
@@ -166,9 +156,20 @@ pub fn write_overflow_chain(
                 redo_body.clone(),
                 zero_undo.clone(),
             );
-            let l = wal.append_record(rec)?;
-            *last_lsn = l;
-            l
+            match wal.append_record(rec) {
+                Ok(l) => {
+                    *last_lsn = l;
+                    l
+                }
+                Err(e) => {
+                    let _ = bpm.unpin_page(pid, false);
+                    let _ = bpm.free_page(pid);
+                    for &wpid in written_pids.iter().rev() {
+                        let _ = bpm.free_page(wpid);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             INVALID_LSN
         };
@@ -179,26 +180,31 @@ pub fn write_overflow_chain(
             p.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(&redo_body);
             if lsn != INVALID_LSN {
                 p.set_page_lsn(lsn);
-            } else {
-                p.update_checksum();
             }
+            p.update_checksum();
             Ok(())
         });
         let _ = bpm.unpin_page(pid, update_res.is_ok());
-        update_res?;
+        if let Err(e) = update_res {
+            let _ = bpm.free_page(pid);
+            for &wpid in written_pids.iter().rev() {
+                let _ = bpm.free_page(wpid);
+            }
+            return Err(e);
+        }
+
+        written_pids.push(pid);
+        next_pid = pid;
     }
 
     Ok(OverflowDescriptor {
-        head_page_id: pids[0] as u64,
+        head_page_id: next_pid as u64,
         total_len: payload.len() as u32,
         payload_crc32c: crc32c::checksum(payload),
     })
 }
 
-pub fn read_overflow_chain(
-    bpm: &BufferPoolManager,
-    desc: &OverflowDescriptor,
-) -> Result<Vec<u8>> {
+pub fn read_overflow_chain(bpm: &BufferPoolManager, desc: &OverflowDescriptor) -> Result<Vec<u8>> {
     let total_len = desc.total_len as usize;
     if total_len == 0 || total_len > MAX_OVERFLOW_PAYLOAD_BYTES {
         return Err(Error::PageCorrupted(format!(
@@ -396,7 +402,8 @@ pub fn collect_tuple_overflow_heads(buf: &[u8]) -> Vec<PageId> {
                 if pos + OVERFLOW_DESCRIPTOR_LEN > buf.len() {
                     break;
                 }
-                if let Ok(desc) = OverflowDescriptor::from_bytes(&buf[pos..pos + OVERFLOW_DESCRIPTOR_LEN])
+                if let Ok(desc) =
+                    OverflowDescriptor::from_bytes(&buf[pos..pos + OVERFLOW_DESCRIPTOR_LEN])
                     && let Ok(pid) = u32::try_from(desc.head_page_id)
                     && pid != 0
                 {
