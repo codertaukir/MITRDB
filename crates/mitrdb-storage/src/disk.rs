@@ -14,6 +14,28 @@ use mitrdb_observe::GLOBAL_METRICS;
 use crate::crc32c::Crc32cHasher;
 use crate::page::{PAGE_FLAG_FREE, PAGE_TYPE_RAW, Page};
 
+#[cfg(target_os = "linux")]
+fn set_nocow(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    const FS_IOC_GETFLAGS: u64 = 0x80086601;
+    const FS_IOC_SETFLAGS: u64 = 0x40086602;
+    const FS_NOCOW_FL: i64 = 0x00800000;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    unsafe {
+        let mut flags: i64 = 0;
+        if ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags as *mut i64) == 0
+            && flags & FS_NOCOW_FL == 0
+        {
+            flags |= FS_NOCOW_FL;
+            let _ = ioctl(file.as_raw_fd(), FS_IOC_SETFLAGS, &flags as *const i64);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn set_nocow(_file: &std::fs::File) {}
+
 pub struct DiskManager {
     op_gate: RwLock<()>,
     file: Mutex<File>,
@@ -134,6 +156,9 @@ impl DiskManager {
             .create(true)
             .truncate(false)
             .open(&path_buf)?;
+        if file.metadata()?.len() == 0 {
+            set_nocow(&file);
+        }
         sync_parent_dir(&path_buf)?;
 
         let file_len = file.metadata()?.len();

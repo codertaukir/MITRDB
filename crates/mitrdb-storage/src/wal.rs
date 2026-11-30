@@ -22,7 +22,7 @@ const PENDING_ARENA_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Above this capacity an emptied arena is shrunk back (a bulk statement can grow it to tens of MB).
 const ARENA_SHRINK_MIN_CAPACITY: usize = 4 * 1024 * 1024;
 /// Default max adaptive group-commit linger window (2 ms).
-const DEFAULT_GROUP_COMMIT_LINGER_MICROS: u64 = 2_000;
+const DEFAULT_GROUP_COMMIT_LINGER_MICROS: u64 = 5_000;
 /// Default max commit records coalesced before flushing immediately without waiting.
 const DEFAULT_GROUP_COMMIT_MAX_BATCH: usize = 64;
 /// If commits arrive within this horizon, treat traffic as an active burst eligible for linger coalescing.
@@ -38,6 +38,28 @@ pub struct CheckpointMetadata {
     pub max_sys_txn_id: TxnId,
     pub segments_reclaimed: usize,
 }
+
+#[cfg(target_os = "linux")]
+fn set_nocow(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    const FS_IOC_GETFLAGS: u64 = 0x80086601;
+    const FS_IOC_SETFLAGS: u64 = 0x40086602;
+    const FS_NOCOW_FL: i64 = 0x00800000;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    unsafe {
+        let mut flags: i64 = 0;
+        if ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags as *mut i64) == 0
+            && flags & FS_NOCOW_FL == 0
+        {
+            flags |= FS_NOCOW_FL;
+            let _ = ioctl(file.as_raw_fd(), FS_IOC_SETFLAGS, &flags as *const i64);
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn set_nocow(_file: &std::fs::File) {}
 
 fn wal_open_opts() -> OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
@@ -692,12 +714,18 @@ impl WalManager {
     /// callers) must use this instead of `self.inner.lock()`, otherwise they can
     /// write/truncate the same segment concurrently with the leader.
     /// Configures adaptive group-commit coalescing parameters at runtime.
-    pub fn set_group_commit_linger(&self, max_linger: std::time::Duration, max_batch_commits: usize) {
+    pub fn set_group_commit_linger(
+        &self,
+        max_linger: std::time::Duration,
+        max_batch_commits: usize,
+    ) {
         let micros = max_linger.as_micros().min(u64::MAX as u128) as u64;
         self.group_commit_linger_us
             .store(micros, std::sync::atomic::Ordering::Relaxed);
-        self.group_commit_max_batch
-            .store(max_batch_commits.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.group_commit_max_batch.store(
+            max_batch_commits.max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.linger_cv.notify_all();
     }
 
@@ -951,6 +979,7 @@ impl WalManager {
                 .create(true)
                 .truncate(false)
                 .open(&seg0_path)?;
+            set_nocow(&_file);
             sync_parent_dir(&seg0_path)?;
             if inner.pending.is_empty() {
                 inner.segments = vec![WalSegmentMeta {
@@ -1282,6 +1311,7 @@ impl WalManager {
             .create(true)
             .truncate(true)
             .open(&next_path)?;
+        set_nocow(&file);
         file.sync_all()?;
         sync_parent_dir(&next_path)?;
         inner.segments.push(WalSegmentMeta {
@@ -1817,7 +1847,9 @@ impl WalManager {
                     .create(true)
                     .truncate(false)
                     .open(&seg.path)?;
+                set_nocow(&file);
                 if !seg.existed_before {
+                    set_nocow(&file);
                     sync_parent_dir(&seg.path)?;
                 }
                 *active_slot = Some((seg.segment_id, file));
@@ -1919,6 +1951,7 @@ impl WalManager {
                 .create(true)
                 .truncate(false)
                 .open(&seg_path)?;
+            set_nocow(&file);
             if !existed_before {
                 sync_parent_dir(&seg_path)?;
             }
