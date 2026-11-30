@@ -160,7 +160,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
 
 ### Phase E: Release
-- [ ] E1. `docs/LIMITATIONS.md` update: max BLOB size, row size, concurrency model, partial unique / upsert / composite max cols
+- [x] E1. `docs/LIMITATIONS.md` update: max BLOB size, row size, concurrency model, partial unique / upsert / composite max cols [DONE: UPSERT + partial unique + row-size 3800 added, rest already present]
 - [ ] E2. Git tag (pin-able) + reply template (doc section 10): max BYTES, concurrent sessions, partial unique, composite max cols, upsert, FK CASCADE
 - [ ] E3. Final gate: `cargo test --workspace` + `cargo clippy --workspace` 0 warnings, insert A/B noise (< 3%)
 
