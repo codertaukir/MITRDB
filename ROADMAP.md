@@ -155,7 +155,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 ### Phase D: Naye features (sirf jo C probes mein fail ho ya missing hain)
 - [ ] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()`. Abhi parser mein nahi hai (grep). Doc S8, push registrations / privacy settings
 - [ ] D2. Partial unique index: `CREATE UNIQUE INDEX ... WHERE col IS NULL` (revoked_at IS NULL). Doc S3. Warna app-enforced document karo
-- [ ] D3. ENUM: CHECK `IN ('a','b')` on TEXT (abhi CHECK sirf `col op literal`). Doc S2
+- [x] D3. ENUM: CHECK `IN ('a','b')` on TEXT [DONE probe d3_enum_check_in 2/2: Table add_check_in + ORM check="in (...)" pass, invalid rejected, NULL passes, IN + other check both enforced, comma/quote values ok] Doc S2
 - [ ] D4. Native UUID (16-byte BYTES + helpers) — LOW, app TEXT UUID use karegi. Doc S1
 - [ ] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
 
@@ -196,7 +196,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [verified] FK, CHECK and DEFAULT are enforced by the Table/ORM API only. Raw SQL writes (INSERT/UPDATE/DELETE) through `execute_sql`, `execute_sql_params`, `execute_in_session`, `execute_plan*`, the CLI and TCP are REFUSED on a table that has FK, CHECK or DEFAULT rules, or that is the parent of an FK (error contains `refused`). Only the Table/ORM API may write to such tables. SELECT and DDL are not affected; tables without rules accept raw SQL as before. The guard checks INSERT/UPDATE/DELETE only.
 - [verified] The FK lock works inside one process only. Cascade delete is not atomic.
 - [verified] FK: RESTRICT or ON DELETE CASCADE. The parent column must be a primary key of the same type.
-- [verified] CHECK: `column op literal` (int or text), NULL passes, existing rows are not verified when a check is added.
+- [verified] CHECK: `column op literal` (int or text) + `column IN (...)` via `add_check_in` / ORM `check = "in (...)"`, NULL passes, existing rows are not verified when a check is added.
 - [verified] ORM `Default` applies only when an Option field is None. Schema DEFAULT exists through `set_default` / `#[col(default = ..)]`.
 - [verified] Float: NaN is rejected, -0.0 is stored as 0.0.
 - [verified] Auto id is never reused (`mitrdb_seq` counter table, compare-and-swap). The `mitrdb_` table prefix is reserved (mitrdb_seq, mitrdb_fk, mitrdb_check, mitrdb_default).

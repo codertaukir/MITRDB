@@ -1010,7 +1010,7 @@ impl Table<'_> {
     pub fn add_check(&self, col: &str, op: &str, value: Value) -> Result<()> {
         self.check_name()?;
         let op = op.to_lowercase();
-        if !["=", "!=", ">", "<", ">=", "<=", "like"].contains(&op.as_str()) {
+        if !["=", "!=", ">", "<", ">=", "<=", "like", "in"].contains(&op.as_str()) {
             return Err(bad(format!("unknown check operator '{}'", op)));
         }
         let schema = self
@@ -1064,6 +1064,18 @@ impl Table<'_> {
         Ok(())
     }
 
+    /// CHECK IN: `add_check_in("status", &[val("active"), val("banned")])`
+    /// Stored as one `mitrdb_check` row per value with op = `in`.
+    pub fn add_check_in(&self, col: &str, values: &[Value]) -> Result<()> {
+        if values.is_empty() {
+            return Err(bad("check IN list must not be empty"));
+        }
+        for v in values {
+            self.add_check(col, "in", v.clone())?;
+        }
+        Ok(())
+    }
+
     fn check_checks(&self, names: &[&str], values: &[Value]) -> Result<()> {
         if self.name.starts_with("mitrdb_") || self.server.get_table_schema(CHECK_TABLE)?.is_none()
         {
@@ -1076,6 +1088,8 @@ impl Table<'_> {
             .columns(&["col", "op", "int_val", "text_val"])
             .filter("tbl", "=", Value::Text(self.name.clone()))
             .run()?;
+        let mut in_groups: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
         for row in r.rows {
             let col = txt(&row[0]);
             let op = txt(&row[1]);
@@ -1084,6 +1098,10 @@ impl Table<'_> {
                 (_, Value::Text(x)) => Value::Text(x.clone()),
                 _ => continue,
             };
+            if op == "in" {
+                in_groups.entry(col.clone()).or_default().push(rhs);
+                continue;
+            }
             let Some(i) = names.iter().position(|n| *n == col) else {
                 continue;
             };
@@ -1105,6 +1123,21 @@ impl Table<'_> {
                 return Err(bad(format!(
                     "CHECK failed: {}.{} {} {:?} (got {:?})",
                     self.name, col, op, rhs, v
+                )));
+            }
+        }
+        for (col, allowed) in in_groups {
+            let Some(i) = names.iter().position(|n| *n == col) else {
+                continue;
+            };
+            let v = &values[i];
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            if !allowed.iter().any(|a| a == v) {
+                return Err(bad(format!(
+                    "CHECK failed: {}.{} IN {:?} (got {:?})",
+                    self.name, col, allowed, v
                 )));
             }
         }

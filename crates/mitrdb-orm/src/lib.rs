@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 
 pub use mitrdb_orm_derive::Model;
 
-use mitrdb_server::{Query, Table};
 pub use mitrdb_server::{Error, Result, Server, SessionId, Value};
+use mitrdb_server::{Query, Table};
 
 /// Session-scoped ORM handle returned by `server.session_orm(session_id)`.
 /// All typed queries, inserts, updates, deletes, relations, and counts execute on `session_id`
@@ -610,8 +610,15 @@ impl Orm for Server {
             }
             if let Some(ck) = c.check {
                 for part in ck.split(';') {
-                    let (op, v) = parse_check(part)?;
-                    self.table(M::TABLE).add_check(c.name, op, v)?;
+                    if part.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(vals) = parse_check_in(part)? {
+                        self.table(M::TABLE).add_check_in(c.name, &vals)?;
+                    } else {
+                        let (op, v) = parse_check(part)?;
+                        self.table(M::TABLE).add_check(c.name, op, v)?;
+                    }
                 }
             }
         }
@@ -939,6 +946,57 @@ fn parse_check(part: &str) -> Result<(&'static str, Value)> {
     Ok((op, v))
 }
 
+/// `in ('a','b')` / `in (1,2)` -> list. None if not an IN check.
+fn parse_check_in(part: &str) -> Result<Option<Vec<Value>>> {
+    let t = part.trim();
+    let low = t.to_lowercase();
+    if !(low.starts_with("in ") || low.starts_with("in(")) {
+        return Ok(None);
+    }
+    let inner = t[2..].trim();
+    let inner = inner
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| err(format!("bad check IN '{t}', expected: in (...)")))?
+        .trim();
+    if inner.is_empty() {
+        return Err(err("bad check IN list, empty"));
+    }
+    let mut items: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut chs = inner.chars().peekable();
+    while let Some(ch) = chs.next() {
+        if ch == '\'' {
+            if in_q && chs.peek() == Some(&'\'') {
+                cur.push('\'');
+                chs.next();
+            } else {
+                in_q = !in_q;
+                cur.push(ch);
+            }
+        } else if ch == ',' && !in_q {
+            items.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    items.push(cur.trim().to_string());
+    let mut out = Vec::new();
+    for it in items {
+        if let Some(x) = it.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+            out.push(Value::Text(x.replace("''", "'")));
+        } else {
+            out.push(Value::Int64(
+                it.parse::<i64>()
+                    .map_err(|_| err(format!("bad check IN literal '{it}'")))?,
+            ));
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Option fields that are None and have a `default` are left out, so the default applies.
 fn with_defaults<M: Model>(row: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
     row.into_iter()
@@ -970,8 +1028,15 @@ fn sync_with_table<M: Model>(server: &Server, tbl: &Table<'_>) -> Result<Vec<Str
         }
         if let Some(ck) = c.check {
             for part in ck.split(';') {
-                let (op, v) = parse_check(part)?;
-                tbl.add_check(c.name, op, v)?;
+                if part.trim().is_empty() {
+                    continue;
+                }
+                if let Some(vals) = parse_check_in(part)? {
+                    tbl.add_check_in(c.name, &vals)?;
+                } else {
+                    let (op, v) = parse_check(part)?;
+                    tbl.add_check(c.name, op, v)?;
+                }
             }
         }
     }
