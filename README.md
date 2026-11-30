@@ -105,6 +105,8 @@ Leave it off when measuring throughput, because profiling adds overhead.
 
 ## Usage (Rust)
 
+Copy-paste recipes: [docs/QUICKSTART.md](docs/QUICKSTART.md) — Table/ORM CRUD, UPSERT, CHECK IN, partial unique, FK, DEFAULT, transactions, sessions, pagination, BLOB.
+
 ### Tables
 
 ```rust
@@ -190,6 +192,16 @@ let id = db.insert_get_id(&user)?;
 let adults = db.find(User::age.gt(18)).order_by(User::id).run()?;
 db.update::<User>().set(User::age, 31).filter(User::id.eq(id)).run()?;
 ```
+
+### Recipes: UPSERT / CHECK IN / Partial unique
+```rust
+t.upsert(&[("id", val(1)), ("name", val("Asha"))], &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
+t.upsert_do_nothing(&[("id", val(1))], &["id"])?;
+db.table("users").add_check_in("status", &[val("active"), val("banned")])?;
+// ORM: #[col(check = "in ('active','banned')")] status: String,
+db.execute_sql("CREATE UNIQUE INDEX users_email_active ON users (email) WHERE revoked_at IS NULL")?;
+```
+Poora guide: [docs/QUICKSTART.md](docs/QUICKSTART.md). ORM me upsert nahi hai — Table API ya SQL UPSERT use karo.
 
 ### Per-request sessions (`session_table` & `session_orm`)
 
@@ -310,14 +322,10 @@ Every item was run a small number of times on one machine; counts and exact scop
 
 ## Roadmap
 
-- [ ] Faster inserts: in-place leaf updates with smaller WAL records
-- [ ] Reduce per-row lock bookkeeping
-- [x] Non-unique indexes in `sync()` / `define_table`
-- [x] Prepared statements and `$n` parameter binding (`execute_sql_params`)
-- [ ] Space reclaim for dropped columns (table rewrite)
-- [ ] Containerized, Kubernetes-friendly deployment (StatefulSet with persistent volumes)
+Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) chal rahi hai.
+Poora tracker: [ROADMAP.md](ROADMAP.md). Copy-paste usage: [docs/QUICKSTART.md](docs/QUICKSTART.md).
+Out of scope: NoSQL, replication, consensus, sharding. Single-node, Linux-only.
 
-Out of scope: NoSQL/document store, replication, consensus, sharding. MITRDB stays a single-node, Linux-only SQL engine.
 
 ## Contributing
 

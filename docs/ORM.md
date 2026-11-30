@@ -32,8 +32,17 @@ db.sync::<User>()?;                                 // create or update the tabl
 | `index` | Non-unique index. |
 | `created_at` / `updated_at` | Set to now on insert; `updated_at` is refreshed on every update. |
 | `references = "table.col"` | Foreign key (RESTRICT by default). The parent column must be its primary key. Add `on_delete = "cascade"` for ON DELETE CASCADE (cascade is not atomic). |
-| `default = ..` | Schema DEFAULT (stored in `mitrdb_default`). |
-| `check = ">= 0"` | CHECK constraint. Ops: `= != > < >= <=` and `like 'A%'`. Repeat `check` for several. |
+| `default = ..` | Schema DEFAULT. Text: `default = "'active'"`, int: `default = "5"`, bool: `default = "false"`. Column chhodne par lagta hai. |
+| `check = ">= 0"` | CHECK constraint. Ops: `= != > < >= <=`, `like 'A%'`, `in ('a','b')`. Repeat `check` for several. `NULL` hamesha pass. |
+
+## UPSERT
+
+ORM me `upsert` nahi hai. Table API ya SQL use karo:
+
+```rust
+db.table("users").upsert(&[("id", val(1))], &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
+// SQL: INSERT ... ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
+```
 
 ## Insert
 
