@@ -663,8 +663,10 @@ impl Server {
         {
             return;
         }
-        // A failed auto-checkpoint must not fail the user's statement; it is counted instead.
-        if self.checkpoint_with_meta().is_err() {
+        // Auto-checkpoint must never block the user's statement: try lock, skip if busy.
+        if let Some(ref rec) = self.recovery_mgr
+            && let Some(Err(_)) = rec.try_create_checkpoint_with_meta()
+        {
             GLOBAL_METRICS.checkpoint_errors.fetch_add(1, Relaxed);
         }
         let after = (wal.segment_count() as u64).saturating_mul(wal.max_segment_bytes());

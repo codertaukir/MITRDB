@@ -98,6 +98,10 @@ impl BufferPoolManager {
         self.disk_manager.acquire_op_exclusive()
     }
 
+    pub fn try_acquire_op_exclusive(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        self.disk_manager.try_acquire_op_exclusive()
+    }
+
     pub fn set_wal_check_hook<F>(&self, hook: F)
     where
         F: Fn(Lsn) -> Result<()> + Send + Sync + 'static,
@@ -317,6 +321,8 @@ impl BufferPoolManager {
         }
     }
 
+    // Write lock is for exclusion (claim via atomic pin_count), not &mut access.
+    #[allow(clippy::readonly_write_lock)]
     pub fn new_page(&self, page_type: u16) -> Result<(PageId, Page)> {
         let profile_started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
         let result = (|| {
@@ -329,7 +335,7 @@ impl BufferPoolManager {
                 };
                 if let Some(victim_idx) = popped_free {
                     let claimed = {
-                        let mut frame = self.frames[victim_idx].write().unwrap();
+                        let frame = self.frames[victim_idx].write().unwrap();
                         if frame.pin_count.load(Ordering::Acquire) != 0 || frame.page_id.is_some() {
                             false
                         } else {
@@ -342,7 +348,7 @@ impl BufferPoolManager {
                         let (new_page_id, new_page) = match alloc {
                             Ok(v) => v,
                             Err(e) => {
-                                let mut frame = self.frames[victim_idx].write().unwrap();
+                                let frame = self.frames[victim_idx].write().unwrap();
                                 frame.pin_count.store(0, Ordering::Release);
                                 drop(frame);
                                 self.free_frames.lock().unwrap().push(victim_idx);
@@ -372,7 +378,7 @@ impl BufferPoolManager {
                         } else {
                             drop(target_shard);
                             let _ = self.disk_manager.free_page(new_page_id);
-                            let mut frame = self.frames[victim_idx].write().unwrap();
+                            let frame = self.frames[victim_idx].write().unwrap();
                             frame.pin_count.store(0, Ordering::Release);
                             drop(frame);
                             self.free_frames.lock().unwrap().push(victim_idx);
@@ -819,12 +825,14 @@ impl BufferPoolManager {
         Ok(())
     }
 
+    // Write lock is for exclusion (claim via atomic pin_count), not &mut access.
+    #[allow(clippy::readonly_write_lock)]
     fn find_victim_frame_sharded(
         &self,
         shards: &mut [RwLockWriteGuard<'_, HashMap<PageId, usize>>],
     ) -> Result<usize> {
         for (i, frame_lock) in self.frames.iter().enumerate() {
-            let mut frame = frame_lock.write().unwrap();
+            let frame = frame_lock.write().unwrap();
             if frame.page_id.is_none() && frame.pin_count.load(Ordering::Acquire) == 0 {
                 frame.pin_count.store(1, Ordering::Release);
                 return Ok(i);

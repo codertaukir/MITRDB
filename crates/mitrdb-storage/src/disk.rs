@@ -146,6 +146,32 @@ impl DiskManager {
         let num_pages = (file_len / (PAGE_SIZE as u64)) as u32;
         let freelist_path = Self::freelist_path(&path_buf);
         let mut free_pages = Self::load_freelist(&freelist_path, num_pages);
+        if !free_pages.is_empty() {
+            let before_len = free_pages.len();
+            free_pages.retain(|&pid| {
+                let offset = (pid as u64) * (PAGE_SIZE as u64);
+                if file.seek(SeekFrom::Start(offset)).is_ok() {
+                    let mut hdr = [0u8; 8];
+                    if file.read_exact(&mut hdr).is_ok() {
+                        let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                        let ptype = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
+                        let flags = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+                        let valid_ptype = ptype == PAGE_TYPE_RAW
+                            || ptype == crate::page::PAGE_TYPE_SLOTTED
+                            || ptype == crate::page::PAGE_TYPE_BTREE_LEAF
+                            || ptype == crate::page::PAGE_TYPE_BTREE_INTERNAL
+                            || ptype == crate::page::PAGE_TYPE_OVERFLOW;
+                        if magic == MAGIC_BYTES && valid_ptype && (flags & PAGE_FLAG_FREE) == 0 {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if free_pages.len() != before_len {
+                let _ = Self::save_freelist_static(&freelist_path, &free_pages);
+            }
+        }
 
         if free_pages.is_empty() && num_pages > 1 {
             for pid in 1..num_pages {
@@ -192,6 +218,10 @@ impl DiskManager {
 
     pub fn acquire_op_exclusive(&self) -> RwLockWriteGuard<'_, ()> {
         self.op_gate.write().unwrap()
+    }
+
+    pub fn try_acquire_op_exclusive(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        self.op_gate.try_write().ok()
     }
 
     pub fn begin_backup_tracking(&self) {

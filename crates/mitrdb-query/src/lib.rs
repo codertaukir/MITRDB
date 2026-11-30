@@ -6,6 +6,8 @@ pub use mitrdb_catalog::{
 };
 use mitrdb_common::{Error, Result};
 
+type OnConflictParse = (Vec<String>, bool, Vec<(String, UpsertRhs)>);
+
 thread_local! {
     static PARAMS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3916,9 +3918,7 @@ impl QueryEngine {
         Some(groups)
     }
 
-    fn parse_on_conflict(
-        conflict_sql: &str,
-    ) -> Result<(Vec<String>, bool, Vec<(String, UpsertRhs)>)> {
+    fn parse_on_conflict(conflict_sql: &str) -> Result<OnConflictParse> {
         let s = conflict_sql.trim().trim_end_matches(';').trim();
         if !s.starts_with('(') {
             return Err(Error::TransactionError(

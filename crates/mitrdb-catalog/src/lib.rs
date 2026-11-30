@@ -660,13 +660,13 @@ impl Catalog {
                 column_name, table_name
             )));
         }
-        if let Some(pred) = &predicate {
-            if !schema.columns.iter().any(|c| c.name == pred.column) {
-                return Err(Error::TransactionError(format!(
-                    "Column '{}' not found in table '{}'",
-                    pred.column, table_name
-                )));
-            }
+        if let Some(pred) = &predicate
+            && !schema.columns.iter().any(|c| c.name == pred.column)
+        {
+            return Err(Error::TransactionError(format!(
+                "Column '{}' not found in table '{}'",
+                pred.column, table_name
+            )));
         }
         if state.indexes.values().any(|idx| idx.name == index_name) {
             return Err(Error::TransactionError(format!(

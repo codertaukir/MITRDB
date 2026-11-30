@@ -58,6 +58,15 @@ impl RecoveryManager {
 
     pub fn create_checkpoint_with_meta(&self) -> Result<CheckpointMetadata> {
         let _op_guard = self.bpm.acquire_op_exclusive();
+        self.create_checkpoint_with_meta_in_op()
+    }
+
+    pub fn try_create_checkpoint_with_meta(&self) -> Option<Result<CheckpointMetadata>> {
+        let _op_guard = self.bpm.try_acquire_op_exclusive()?;
+        Some(self.create_checkpoint_with_meta_in_op())
+    }
+
+    fn create_checkpoint_with_meta_in_op(&self) -> Result<CheckpointMetadata> {
         self.wal_manager.flush_all()?;
         self.bpm.flush_all()?;
         let dirty_pages = self.bpm.dirty_page_lsns();
