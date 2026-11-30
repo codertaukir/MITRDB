@@ -2214,11 +2214,30 @@ impl TxnManager {
         false
     }
 
+    pub fn acquire_exclusive_key(
+        &self,
+        txn_id: TxnId,
+        tree: &Arc<BPlusTree>,
+        key: &[u8],
+    ) -> Result<()> {
+        let _ = self.ensure_active_txn_info(txn_id)?;
+        let lock_key = LockKey::Key(Self::scoped_key(tree, key));
+        self.lock_manager.acquire_batch(
+            txn_id,
+            std::slice::from_ref(&lock_key),
+            LockMode::Exclusive,
+        )
+    }
+
     pub fn acquire_exclusive_keys(
         &self,
         txn_id: TxnId,
         targets: &[(&Arc<BPlusTree>, Vec<u8>)],
     ) -> Result<()> {
+        if targets.len() == 1 {
+            let (tree, k) = &targets[0];
+            return self.acquire_exclusive_key(txn_id, tree, k);
+        }
         let _ = self.ensure_active_txn_info(txn_id)?;
         let lock_keys: Vec<LockKey> = targets
             .iter()

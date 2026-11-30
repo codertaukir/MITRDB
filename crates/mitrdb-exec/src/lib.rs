@@ -3322,13 +3322,17 @@ impl Executor {
             }
         }
 
-        let mut lock_targets: Vec<(&Arc<mitrdb_txn::BPlusTree>, Vec<u8>)> =
-            Vec::with_capacity(1 + idx_writes.len());
-        lock_targets.push((&tree, pk_bytes.clone()));
-        for (_, idx_tree, idx_key) in &idx_writes {
-            lock_targets.push((idx_tree, idx_key.clone()));
+        if idx_writes.is_empty() {
+            txn_mgr.acquire_exclusive_key(txn_id, &tree, &pk_bytes)?;
+        } else {
+            let mut lock_targets: Vec<(&Arc<mitrdb_txn::BPlusTree>, Vec<u8>)> =
+                Vec::with_capacity(1 + idx_writes.len());
+            lock_targets.push((&tree, pk_bytes.clone()));
+            for (_, idx_tree, idx_key) in &idx_writes {
+                lock_targets.push((idx_tree, idx_key.clone()));
+            }
+            txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
         }
-        txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
 
         if txn_mgr.get(txn_id, &tree, &pk_bytes)?.is_some() {
             return Err(Error::WriteConflict(format!(
