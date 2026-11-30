@@ -530,20 +530,27 @@ fn serve_stream<S: Read + Write>(
         }
         let upload_deadline = if uploading {
             let idle = upload_last.and_then(|last| last.checked_add(config.blob_idle_timeout));
-            let total = upload_started.and_then(|start| start.checked_add(config.blob_total_timeout));
-            match (idle, total) { (Some(i), Some(tt)) => Some(std::cmp::min(i, tt)), (Some(i), None) => Some(i), (None, Some(tt)) => Some(tt), (None, None) => None }
-        } else { None };
-        let cur_limits = FrameLimits { frame_timeout: Some(config.frame_timeout), deadline: upload_deadline };
-        let request = match read_frame_with_limits(
-            stream,
-            config.max_frame_bytes,
-            shutdown,
-            cur_limits,
-        ) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break Ok(()),
-            Err(err) => break Err(err),
+            let total =
+                upload_started.and_then(|start| start.checked_add(config.blob_total_timeout));
+            match (idle, total) {
+                (Some(i), Some(tt)) => Some(std::cmp::min(i, tt)),
+                (Some(i), None) => Some(i),
+                (None, Some(tt)) => Some(tt),
+                (None, None) => None,
+            }
+        } else {
+            None
         };
+        let cur_limits = FrameLimits {
+            frame_timeout: Some(config.frame_timeout),
+            deadline: upload_deadline,
+        };
+        let request =
+            match read_frame_with_limits(stream, config.max_frame_bytes, shutdown, cur_limits) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            };
         if uploading {
             upload_last = Some(Instant::now());
             if request.as_slice() == b"BLOB_UPLOAD_FINISH" {
@@ -553,21 +560,43 @@ fn serve_stream<S: Read + Write>(
                 active_uploads.fetch_sub(1, Ordering::AcqRel);
                 match server.finish_blob_write(session_id) {
                     Ok(desc) => {
-                        write_response(stream, format!(r#"{{"status":"ok","result":{{"type":"blob_ref","head_page_id":{},"total_len":{},"payload_crc32c":{}}}}}"#, desc.head_page_id, desc.total_len, desc.payload_crc32c), config.max_frame_bytes)?;
+                        write_response(
+                            stream,
+                            format!(
+                                r#"{{"status":"ok","result":{{"type":"blob_ref","head_page_id":{},"total_len":{},"payload_crc32c":{}}}}}"#,
+                                desc.head_page_id, desc.total_len, desc.payload_crc32c
+                            ),
+                            config.max_frame_bytes,
+                        )?;
                     }
                     Err(err) => {
-                        write_response(stream, error_json("SQL_ERROR", &err.to_string()), config.max_frame_bytes)?;
+                        write_response(
+                            stream,
+                            error_json("SQL_ERROR", &err.to_string()),
+                            config.max_frame_bytes,
+                        )?;
                     }
                 }
                 continue;
             }
             if request.len() > 65536 {
-                write_response(stream, error_json("CHUNK_TOO_LARGE", "chunk frame must be <= 64KB"), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("CHUNK_TOO_LARGE", "chunk frame must be <= 64KB"),
+                    config.max_frame_bytes,
+                )?;
                 continue;
             }
             match server.write_blob_chunk(session_id, &request) {
                 Ok(()) => {
-                    write_response(stream, format!(r#"{{"status":"ok","result":"CHUNK_OK","bytes":{}}}"#, request.len()), config.max_frame_bytes)?;
+                    write_response(
+                        stream,
+                        format!(
+                            r#"{{"status":"ok","result":"CHUNK_OK","bytes":{}}}"#,
+                            request.len()
+                        ),
+                        config.max_frame_bytes,
+                    )?;
                 }
                 Err(err) => {
                     let _ = server.abort_blob_write(session_id);
@@ -575,7 +604,11 @@ fn serve_stream<S: Read + Write>(
                     upload_started = None;
                     upload_last = None;
                     active_uploads.fetch_sub(1, Ordering::AcqRel);
-                    write_response(stream, error_json("SQL_ERROR", &err.to_string()), config.max_frame_bytes)?;
+                    write_response(
+                        stream,
+                        error_json("SQL_ERROR", &err.to_string()),
+                        config.max_frame_bytes,
+                    )?;
                 }
             }
             continue;
@@ -594,7 +627,11 @@ fn serve_stream<S: Read + Write>(
 
         if request.eq_ignore_ascii_case("BLOB_UPLOAD_START") {
             if !reserve_connection(active_uploads, config.max_concurrent_uploads) {
-                write_response(stream, error_json("TOO_MANY_UPLOADS", "max concurrent blob uploads reached"), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("TOO_MANY_UPLOADS", "max concurrent blob uploads reached"),
+                    config.max_frame_bytes,
+                )?;
                 continue;
             }
             match server.begin_blob_write_default(session_id) {
@@ -602,50 +639,110 @@ fn serve_stream<S: Read + Write>(
                     uploading = true;
                     upload_started = Some(Instant::now());
                     upload_last = Some(Instant::now());
-                    write_response(stream, r#"{"status":"ok","result":"BLOB_UPLOAD_STARTED"}"#.to_string(), config.max_frame_bytes)?;
+                    write_response(
+                        stream,
+                        r#"{"status":"ok","result":"BLOB_UPLOAD_STARTED"}"#.to_string(),
+                        config.max_frame_bytes,
+                    )?;
                 }
                 Err(err) => {
                     active_uploads.fetch_sub(1, Ordering::AcqRel);
-                    write_response(stream, error_json("SQL_ERROR", &err.to_string()), config.max_frame_bytes)?;
+                    write_response(
+                        stream,
+                        error_json("SQL_ERROR", &err.to_string()),
+                        config.max_frame_bytes,
+                    )?;
                 }
             }
             continue;
         }
-        if request.to_ascii_uppercase().starts_with("BLOB_DOWNLOAD_RANGE ") || request.to_ascii_uppercase().starts_with("BLOB_DOWNLOAD_STREAM ") {
+        if request
+            .to_ascii_uppercase()
+            .starts_with("BLOB_DOWNLOAD_RANGE ")
+            || request
+                .to_ascii_uppercase()
+                .starts_with("BLOB_DOWNLOAD_STREAM ")
+        {
             let parts: Vec<&str> = request.split_whitespace().collect();
-            let parsed: Option<(u64, u64, u64, u64, u64)> = if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_RANGE") && parts.len() == 6 {
-                match (parts[1].parse::<u64>().ok(), parts[2].parse::<u64>().ok(), parts[3].parse::<u64>().ok(), parts[4].parse::<u64>().ok(), parts[5].parse::<u64>().ok()) {
-                    (Some(h), Some(tot), Some(crc), Some(off), Some(ln)) => Some((h, tot, crc, off, ln)),
-                    _ => None,
-                }
-            } else if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_STREAM") && parts.len() == 4 {
-                match (parts[1].parse::<u64>().ok(), parts[2].parse::<u64>().ok(), parts[3].parse::<u64>().ok()) {
-                    (Some(h), Some(tot), Some(crc)) => Some((h, tot, crc, 0, tot)),
-                    _ => None,
-                }
-            } else { None };
+            let parsed: Option<(u64, u64, u64, u64, u64)> =
+                if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_RANGE") && parts.len() == 6 {
+                    match (
+                        parts[1].parse::<u64>().ok(),
+                        parts[2].parse::<u64>().ok(),
+                        parts[3].parse::<u64>().ok(),
+                        parts[4].parse::<u64>().ok(),
+                        parts[5].parse::<u64>().ok(),
+                    ) {
+                        (Some(h), Some(tot), Some(crc), Some(off), Some(ln)) => {
+                            Some((h, tot, crc, off, ln))
+                        }
+                        _ => None,
+                    }
+                } else if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_STREAM") && parts.len() == 4
+                {
+                    match (
+                        parts[1].parse::<u64>().ok(),
+                        parts[2].parse::<u64>().ok(),
+                        parts[3].parse::<u64>().ok(),
+                    ) {
+                        (Some(h), Some(tot), Some(crc)) => Some((h, tot, crc, 0, tot)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
             let (head, total, crc64, off, len) = match parsed {
                 Some(v) => v,
                 None => {
-                    write_response(stream, error_json("BAD_DOWNLOAD_ARGS", "expected BLOB_DOWNLOAD_RANGE head total crc offset len or BLOB_DOWNLOAD_STREAM head total crc"), config.max_frame_bytes)?;
+                    write_response(
+                        stream,
+                        error_json(
+                            "BAD_DOWNLOAD_ARGS",
+                            "expected BLOB_DOWNLOAD_RANGE head total crc offset len or BLOB_DOWNLOAD_STREAM head total crc",
+                        ),
+                        config.max_frame_bytes,
+                    )?;
                     continue;
                 }
             };
             if crc64 > u32::MAX as u64 {
-                write_response(stream, error_json("BAD_DOWNLOAD_ARGS", "crc out of range"), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("BAD_DOWNLOAD_ARGS", "crc out of range"),
+                    config.max_frame_bytes,
+                )?;
                 continue;
             }
             if off.checked_add(len).is_none_or(|end| end > total) {
-                write_response(stream, error_json("OUT_OF_RANGE", "offset+len exceeds total_len"), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("OUT_OF_RANGE", "offset+len exceeds total_len"),
+                    config.max_frame_bytes,
+                )?;
                 continue;
             }
-            let desc = OverflowDescriptorV2 { head_page_id: head, total_len: total, payload_crc32c: crc64 as u32 };
+            let desc = OverflowDescriptorV2 {
+                head_page_id: head,
+                total_len: total,
+                payload_crc32c: crc64 as u32,
+            };
             if let Err(err) = server.open_blob_read(session_id, desc) {
-                write_response(stream, error_json("SQL_ERROR", &err.to_string()), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("SQL_ERROR", &err.to_string()),
+                    config.max_frame_bytes,
+                )?;
                 continue;
             }
             let chunks = len.div_ceil(65536);
-            write_response(stream, format!(r#"{{"status":"ok","result":"BLOB_DOWNLOAD_START","bytes":{},"chunks":{}}}"#, len, chunks), config.max_frame_bytes)?;
+            write_response(
+                stream,
+                format!(
+                    r#"{{"status":"ok","result":"BLOB_DOWNLOAD_START","bytes":{},"chunks":{}}}"#,
+                    len, chunks
+                ),
+                config.max_frame_bytes,
+            )?;
             let mut cur = off;
             let mut remain = len;
             let mut dl_err: Option<String> = None;
@@ -660,13 +757,27 @@ fn serve_stream<S: Read + Write>(
                         cur += step as u64;
                         remain -= step as u64;
                     }
-                    Err(err) => { dl_err = Some(err.to_string()); break; }
+                    Err(err) => {
+                        dl_err = Some(err.to_string());
+                        break;
+                    }
                 }
             }
             if let Some(msg) = dl_err {
-                write_response(stream, error_json("SQL_ERROR", &msg), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    error_json("SQL_ERROR", &msg),
+                    config.max_frame_bytes,
+                )?;
             } else {
-                write_response(stream, format!(r#"{{"status":"ok","result":"BLOB_DOWNLOAD_END","bytes":{}}}"#, len), config.max_frame_bytes)?;
+                write_response(
+                    stream,
+                    format!(
+                        r#"{{"status":"ok","result":"BLOB_DOWNLOAD_END","bytes":{}}}"#,
+                        len
+                    ),
+                    config.max_frame_bytes,
+                )?;
             }
             continue;
         }
