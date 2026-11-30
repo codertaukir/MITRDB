@@ -511,7 +511,7 @@ impl Tuple {
             return Err(Error::OutOfSpace);
         }
 
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(logical_size);
         buf.extend_from_slice(&(values.len() as u16).to_le_bytes());
         for v in values {
             match v {
