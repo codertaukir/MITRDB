@@ -299,3 +299,26 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] Regression: v2_m2_2 1/1, v1_group_f 6/6, ckpt_reclaim 6/6, cargo fmt -p mitrdb-storage + clippy -D warnings clean.
 - [x] Full gate: cargo test --workspace — sab test result: ok, 0 FAILED.
 - [ ] Phase C pending in order: C3 multi-session concurrent DML, C4 sync() 70+ tables, C5 Unique + NULL composite, C7 expiry purge 100k+, C8 COUNT(*) WHERE. Probe pehle, fix baad mein.
+
+## 2026-11-30 - Perf + MITRLY Upgrade Status
+Perf guard: is patch me sirf docs change hai, code change nahi - perf same rahega.
+Verify rule har perf patch ke liye: 3-run median + duplicate-PK test + soak PASS, warna revert.
+
+### Perf - insert/scan (perf_bench 25000 rows, 50 scans, batch 250)
+- Baseline: raw 45k, durable 36k, scan 52ms
+- Ab: raw median 62k (58k-65k range), durable 50k, scan 48.7ms
+- Commits: 21551aa batched InsertMany no-index, c779d05 put_pre_locked + bench chunk 250, 2ad429d drop redundant recorded_keys
+- Profile: LockMutexWait 44ms -> 0.4ms, LockBookkeeping 94ms -> 78ms, TxnPut 247ms -> 187ms, Plan 624ms -> 525ms
+- Correctness: duplicate-PK InsertMany test PASS, txn + exec tests PASS
+
+### MITRLY Full Upgrade - status 2026-11-30
+MUST done: M1 large BYTES (256 KiB inline, 128 MiB streaming BLOB), M2 per-request sessions, M3 unique TEXT + many NULL, M7 InsertMany, M8 crash recovery CLR, M9 Tokio sync API
+MUST partial: M4 secondary index planner use verify karna hai, M5 TIMESTAMP ordering + range verify karna hai, M6 SAVEPOINT nahi hai, M10 70+ tables boot cost check baki hai
+SHOULD baki: S1 native UUID nahi (TEXT), S2 ENUM/CHECK nahi (TEXT), S3 partial unique nahi (app-enforced), S4 composite secondary confirm karna hai, S5 FK CASCADE nahi (app-enforced), S6 batch DELETE partial, S7 LIKE prefix confirm karna hai, S8 UPSERT ON CONFLICT in-progress (D1), S9 Count filter check baki, S10 backup partial
+NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - backend inka wait nahi karta
+
+### Next
+- S8 UPSERT D1 finish karo, uske baad S4 + S7 confirm karo
+- M10: 70+ tables sync boot time measure karo
+- Koi bhi perf patch docs ke bina commit nahi hoga
+
