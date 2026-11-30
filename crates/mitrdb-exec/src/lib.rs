@@ -1822,7 +1822,7 @@ impl Executor {
             PhysicalPlan::InsertMany { schema, rows } => {
                 let (tid, auto_commit) = Self::ensure_txn(txn_mgr, *active_txn, default_isolation)?;
                 let mark = Self::stmt_mark(txn_mgr, tid, auto_commit);
-                let mut res: Result<ExecutionResult> = if catalog
+                let res: Result<ExecutionResult> = if catalog
                     .get_table_indexes(schema.table_id)
                     .is_empty()
                 {
@@ -3294,7 +3294,7 @@ impl Executor {
         txn_mgr: &TxnManager,
         txn_id: TxnId,
         schema: &TableSchema,
-        rows: &Vec<Vec<Value>>,
+        rows: &[Vec<Value>],
     ) -> Result<ExecutionResult> {
         if rows.is_empty() {
             return Ok(ExecutionResult::Affected(0));
