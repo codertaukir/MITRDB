@@ -323,8 +323,8 @@ NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - 
 - Koi bhi perf patch docs ke bina commit nahi hoga
 
 
-## MITRLY - Kya Karna Hai - Checklist
-`[x]` = done + tested, `[ ]` = baki / deferred. Yehi list source of truth hai.
+## Backend - Kya Karna Hai - Checklist (kisi bhi backend ke liye)
+`[x]` = done + tested, `[ ]` = baki / deferred. Yehi list source of truth hai. Engine generic hai - MITRLY / koi bhi Axum / Actix / plain Rust / TCP client, sab same Server API use karenge. Engine me koi MITRLY-specific code nahi hai.
 
 MUST:
 - [x] M1 Large BYTES - 256 KiB inline + 128 MiB streaming BLOB, Phase A/B done
@@ -357,5 +357,5 @@ NICE - backend wait nahi karta:
 - [ ] N-4 LISTEN/NOTIFY - Redis pubsub pe hai
 - [ ] N-5 Postgres wire - required nahi hai
 
-Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki.
+Result: MUST 10/10 done - kisi bhi backend ke liye, SHOULD 9/10 done + 1 deferred, NICE 0/5 by design baki.
 
