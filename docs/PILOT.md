@@ -3,9 +3,9 @@
 Status: PILOT only. Experimental, single-node. PostgreSQL / YugabyteDB ka replacement nahi.
 CI: run #180 (commit 7eca40d, branch main): success (audit, test, deny). Baad ke commits docs-only hain, unka CI alag dekho.
 
-Test hua (sab ek VM / ek disk config: QEMU, virsh destroy, directsync, ext4, 4 threads; har cut ek run):
-- Power-loss INSERT-only: 10 cuts. I/U/D soak: 4 cuts + ~100 min soak 1 cut (WAL 5 segments, 65141 ids). Multi-table txn + counter: 4 cuts. DDL loop (single thread): 4 cuts. Sab mein lost=0 phantom=0 (txn: torn=0; DDL: bad=0).
-- Host, process kill -9 (power-loss nahi): backup + concurrent I/U/D writers (har backup restore+verify, bad=0); TCP+TLS 100 aur 200 clients (loopback).
+Test hua (QEMU VM hardware power-cut: `virsh destroy`, `directsync`, ext4, 4 threads; har cut ek run):
+- Power-loss INSERT-only: 10 cuts. I/U/D soak: 4 cuts + ~100 min soak 1 cut (WAL 5 segments, 65141 ids). Multi-table txn + counter: 4 cuts. DDL loop (single thread): 4 cuts. Sab mein `lost=0 phantom=0` (txn: `torn=0`; DDL: `bad=0`).
+- Host, process `SIGKILL` / `kill -9` (VM hardware power-loss nahi): active checkpoint + concurrent group-commit / 16 KB overflow writes (`crash_recovery_concurrent.rs`); backup + concurrent I/U/D writers (har backup restore+verify, `bad=0`); TCP+TLS 100/200 clients + default 128 connection limit under 220 clients (`network_limits.rs`); concurrent DDL+DML (`concurrent_ddl_dml.rs`) aur Axum pooled session stress (`axum_concurrency_stress.rs`, `axum_orm_concurrency_stress.rs`).
 Ye test evidence hai, guarantee nahi.
 
 ## 1. Sirf non-critical data
@@ -38,8 +38,7 @@ Restore check (hafte mein ek baar, alag dir mein; destination pehle se EXIST nah
 - Lock network filesystem (NFS) par guaranteed nahi, local disk hi use karo.
 
 ## Abhi untested
-- Doosra filesystem / hardware / disk config; power-loss ke dauran backup
-- Concurrent DDL, DDL + DML saath, ALTER DROP/RENAME COLUMN
-- TLS: default connection limit (128) par 200 clients, slow clients, real network (drill sirf loopback par, --max-connections 256)
+- Doosra filesystem / hardware / disk config; VM hardware power-loss (`virsh destroy`) mid-checkpoint ya backup ke dauran
+- ALTER DROP/RENAME COLUMN under power loss
+- Real network (non-loopback WAN/packet loss) under high TLS concurrency
 - ~100 min se lamba soak
-- insert_auto explicit txn ke andar WriteConflict retry (sirf basic ROLLBACK/COMMIT test hua)
