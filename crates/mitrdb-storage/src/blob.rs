@@ -857,7 +857,9 @@ mod reader_tests {
         let mut r = BlobReader::open(bpm.clone(), fin.descriptor).unwrap();
         assert!(r.read_range(OVERFLOW_CHUNK_CAPACITY as u64, 10).is_err());
         let mut buf = vec![0u8; payload.len()];
-        let e = r.seek(SeekFrom::Start(0)).and_then(|_| r.read_exact(&mut buf));
+        let e = r
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| r.read_exact(&mut buf));
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_dir_all(dir);
     }

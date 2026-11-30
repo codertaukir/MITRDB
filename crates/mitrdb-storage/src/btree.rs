@@ -1407,7 +1407,11 @@ impl BPlusTree {
         Ok(out)
     }
 
-    pub fn range_scan_bounds_limited(&self, range: &KeyRange, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn range_scan_bounds_limited(
+        &self,
+        range: &KeyRange,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if range.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -1449,7 +1453,11 @@ impl BPlusTree {
         Ok(out)
     }
 
-    pub fn range_scan_bounds_rev_limited(&self, range: &KeyRange, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn range_scan_bounds_rev_limited(
+        &self,
+        range: &KeyRange,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if range.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
