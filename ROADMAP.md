@@ -322,3 +322,40 @@ NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - 
 - M10: 70+ tables sync boot time measure karo
 - Koi bhi perf patch docs ke bina commit nahi hoga
 
+
+## MITRLY - Kya Karna Hai - Checklist
+Tick matlab DONE, cross matlab NOT DONE, ~ matlab PARTIAL / IN-PROGRESS. Yehi list dekh ke kaam karna hai.
+
+MUST - bina iske full product nahi chalega:
+- M1 Large BYTES 256KB+ : DONE - 256 KiB inline + 128 MiB streaming BLOB
+- M2 Concurrent writers Tokio : DONE - per-request session + Axum stress test
+- M3 Unique TEXT + many NULL : DONE - unique me many NULL allow
+- M4 Secondary index TEXT/INT/TIMESTAMP : PARTIAL - CREATE INDEX hai, planner use verify karna hai
+- M5 Range + ORDER BY + LIMIT/OFFSET : PARTIAL - basic hai, TIMESTAMP ordering verify karna hai
+- M6 Txn + SAVEPOINT : PARTIAL - BEGIN/COMMIT/ROLLBACK hai, SAVEPOINT nahi hai
+- M7 Atomic multi-row insert : DONE - InsertMany batch 62k, put_pre_locked
+- M8 Crash recovery : DONE - CLR, split reconciliation, auto-checkpoint
+- M9 Embedded API Tokio : DONE - sync API + spawn_blocking
+- M10 Idempotent sync 70+ tables : PARTIAL - sync hai, 70+ boot cost check baki hai
+
+SHOULD - strong need, backend inka wait nahi karta, TEXT + app-enforced pe chal raha hai:
+- S1 Native UUID : NOT DONE - TEXT 36-char chal raha hai
+- S2 ENUM / CHECK : NOT DONE - TEXT + app validation
+- S3 Partial unique WHERE revoked_at IS NULL : NOT DONE - app-enforced
+- S4 Composite index 2-4 cols : PARTIAL - composite PK hai, composite secondary confirm karna hai
+- S5 FK CASCADE / RESTRICT : NOT DONE - app-enforced
+- S6 Batch DELETE purge : PARTIAL - PK-narrowed DELETE + batch free_pages hai, purge perf test baki
+- S7 LIKE prefix% index : TO VERIFY - confirm karna hai
+- S8 UPSERT ON CONFLICT : IN-PROGRESS - D1 chal raha hai, parser me nahi hai
+- S9 Count filter fast : TO VERIFY - unread badge ke liye check karna hai
+- S10 Backup/restore online : PARTIAL - server.backup + validate_backup hai
+
+NICE - backend wait nahi karta:
+- N1 Expression index lower(email) : NOT DONE - app email_lower column use karta hai
+- N2 JSON/JSONB : NOT DONE - TEXT JSON chal raha hai
+- N3 Full-text search : NOT DONE
+- N4 LISTEN/NOTIFY : NOT DONE - Redis pubsub pe hai
+- N5 Postgres wire : NOT DONE - required nahi hai
+
+Docs DONE: ROADMAP 2026-11-30, README, LIMITATIONS, clippy clean, soak PASS 56 rounds 45MB growth 0MB, perf 62k
+
