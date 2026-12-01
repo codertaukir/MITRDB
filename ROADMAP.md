@@ -50,6 +50,8 @@ Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK 
 
 - [x] range_scan_directed: candidate key set bulk build, raw_values HashMap, extend_keys_in_range redundant clone skip: full-scan p50 (N=20000, 10 rounds A/B interleaved) 72.1ms -> 58.2ms, insert noise (53.4k vs 53.4k rows/s). txn/exec/server tests + ckpt_reclaim 100/100
 
+- [x] Scan perf guard: exec reserve (6cb282b) + finalize identity early-return (2889403). Full-scan p50 71ms -> 69.3ms median, 5-run bench stable 69.0 vs 69.5ms identical-binary A/B (0.7%), per-row 690ns. Insert per-row 22.7 vs 23.4us noise, 31k outlier CPU 700MHz throttle tha (1700-2000MHz par wapas 44k). Soak PASS 94 rounds 300s growth 0MB. TLS cli test workspace me 1x ConnectionReset flaky, akela 3/3 pass.
+
 ## P0: Production Readiness & Memory Safety
 - [x] B+Tree free_btree_page pin safety (caf1b77): Page ko WAL append tak pinned rakha taaki WAL append ke dauran eviction race na bane; WAL failure par safe unpin aur clean error return. `ckpt_reclaim` aur recovery suites pass.
 - [x] `insert_many` par WAL pressure hook: `PhysicalPlan::InsertMany` mein har 64 rows par 16MB pressure check (`relieve_wal_pressure`); `wal_pressure_insert_flush` crash recovery test + `insert_many_wal_pressure_test` rollback test verified (bf0fc73)
