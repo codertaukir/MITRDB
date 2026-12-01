@@ -91,3 +91,9 @@ All results are observations from a small number of runs, not guarantees. Every 
 - Indexes: secondary + composite PK supported, composite secondary + LIKE prefix range to be confirmed.
 - FK / partial unique / ENUM / native UUID: not enforced in engine, app-enforced via TEXT + checks.
 
+
+## 2026-12-01 (evening) - Confirmed Limits
+- WAL Async: power-crash may lose up to 10ms of Async commits. Sync commits never lost. Process-crash loses 0 for Async.
+- Batch B-tree: `insert_batch_logged` is best-effort, stops on full leaf / dup. Root write-lock + hint invalidation hurts 4-thread, so concurrent path uses per-row fast-path.
+- Perf variance: 4-core InsertMany Async 75k-126k rows/sec run-to-run. Quote range + median, not one run.
+- `relieve_wal_pressure` per-64 removed. Batch-500 commit flushes WAL, pending ~50KB per batch.

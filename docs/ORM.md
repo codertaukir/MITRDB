@@ -137,3 +137,7 @@ threads of one process (see `tests/auto_concurrent.rs`, `tests/fk_race.rs`).
 `cargo run --release -p mitrdb-orm --example quickstart`
 
 See also [LIMITATIONS.md](LIMITATIONS.md).
+
+## InsertMany Async
+`insert_many` (Sync) / `insert_many_async` (Async) for atomic multi-row insert. Duplicate PK rolls back whole batch via `rollback_to_mark`. Sorted keys, per-row fast-path.
+UPSERT: `upsert_do_nothing`, `UPDATED_AT` auto-refresh done. Use Async only for non-payment rows.

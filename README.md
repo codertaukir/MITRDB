@@ -356,3 +356,14 @@ MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-req
 Perf: `perf_bench` 100k rows, `InsertMany` batch - 80k rows/s on `/tmp` (tmpfs), 52k rows/s on `$HOME` disk, same code, diff is disk not code. CPU 800MHz throttled during run, scan 196ms tmpfs vs 231ms disk.
 Vacuum: 100k insert + 50k delete + vacuum - vacuum helps scan (53ms vs 230ms) but not insert. Re-insert after delete is 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL, not vacuum.
 UUID: `UUID` type done, 13 tests PASS, no perf regression on `INT` path (stash test: 51k with UUID, 51k without UUID).
+
+## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
+
+Durability: normal messages Async, payment/important Sync. Async = background sync 10ms, power-crash loss max 10ms, process-crash 0 loss. Sync = 0 loss, path unchanged.
+API: `ForceAsyncCommit`, `insert_async`, `execute_sql_async`, `insert_many` / `insert_many_async`, `commit_async`, `commit_or_abort_async`.
+InsertMany: exec builds sorted `kvs`, per-row leaf-latch fast-path. `relieve_wal_pressure` per-64 removed, batch-500 commit flushes WAL.
+Batch B-tree: `insert_batch_logged` (cc6fd13) + `put_batch_pre_locked` (a2ed872) kept for future leaf-latch batch. Root write-lock + hint invalidation hurt 4-thread, so exec stays per-row. Batch loop cut BtreeMutation 75877 -> 1568, WalAppend 85k -> 14k, but rows/sec did not improve due to contention, so reverted.
+Perf (4-core, release, InsertMany Async batch-500, 80k rows): 75k-126k rows/sec run-to-run variance, median ~100k. Single-row Async 42,624 vs Sync 4,158. Do not quote one number as final, soak after.
+Axum/Tokio: DB core sync/blocking, Axum handlers use `spawn_blocking`, do not mix Tokio loop with WAL fsync.
+Clippy: workspace clean (4d3feb9).
+Next: soak + data-safety (crash-replay, checksum, duplicate/rollback) - see docs/PILOT.md.

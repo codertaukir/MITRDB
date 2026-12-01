@@ -361,3 +361,8 @@ Perf: perf_bench 100k rows - 80k rows/s on /tmp (tmpfs), 52k rows/s on $HOME dis
 UUID: native UUID DONE, commit e5c20d3, 13 tests PASS, no INT perf regression (stash test 51k with UUID, 51k without).
 Vacuum: 100k insert + 50k delete + vacuum - VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum. Re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s.
 Freelist: sync_all only on sync(), hot path write+rename, SIGKILL safe, crash test 3/3 pass (f23e115).
+
+## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
+Done: WAL async prep + split flush + `flush_up_to_written`/`sync_written` (3f90f06, 1dfd037), `commit_async` (26e784b), background 10ms sync via Weak (10a0bd5), `commit_or_abort_async` (c46138b), sync fast-path single-lock (597f449), `insert_async` (1f686df), `execute_sql_async` (b7d404d), `InsertMany` (9c034be), catalog sync_roots fast-path (70519fa), storage `insert_batch_logged` (cc6fd13), exec sorted kvs per-row (a2ed872), clippy clean (4d3feb9).
+Not done: leaf-latch batch (root-lock batch reverted), D1 UPSERT follow-up, soak + data-safety final gate.
+Next (tomorrow): soak_test.sh long run + SIGKILL + power-loss drill + WAL replay + checksum + duplicate-PK/rollback. Perf numbers only after 3-run median.

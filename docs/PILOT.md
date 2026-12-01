@@ -42,3 +42,10 @@ Restore check (hafte mein ek baar, alag dir mein; destination pehle se EXIST nah
 - ALTER DROP/RENAME COLUMN under power loss
 - Real network (non-loopback WAN/packet loss) under high TLS concurrency
 - ~100 min se lamba soak
+
+## 2026-12-02 - Soak + Data-safety (kal karna hai)
+- Soak: `scripts/soak_test.sh` long run, RSS + growth check, no leak.
+- Crash: SIGKILL mid-batch, restart, acked rows present, uncommitted rolled back, no phantom/dup.
+- Power-loss: VM hard cut, WAL replay, checksum pass, DB accepts new writes.
+- Correctness: duplicate-PK, rollback_to_mark, MVCC visibility, split-case partial batch.
+- Gate: 3-run median + soak PASS + clippy clean, warna revert.

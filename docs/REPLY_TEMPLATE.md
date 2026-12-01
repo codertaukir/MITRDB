@@ -26,3 +26,8 @@ Use this when someone asks what MITRDB can / cannot do. All numbers are verified
 - FK: RESTRICT or ON DELETE CASCADE. Parent column must be PK of same type.
 - Cascade delete is NOT atomic. FK / CHECK / DEFAULT enforced by Table/ORM API only — raw SQL writes on such tables are REFUSED.
 - Pin-able release: git tag `v0.1.0` (Phase A/B/C/D done).
+
+## WAL Async
+Async: normal messages, max 10ms power-crash loss. Sync: payment/important, 0 loss.
+## InsertMany
+`insert_many_async` batch-500, sorted kvs, per-row fast-path. Duplicate PK = whole batch rollback.
