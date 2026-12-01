@@ -3850,6 +3850,7 @@ impl Executor {
         match filter {
             None => {
                 let entries = txn_mgr.scan(txn_id, &tree)?;
+                matched_tuples.reserve(entries.len());
                 for (_pk_bytes, row_bytes) in entries {
                     matched_tuples.push(Tuple::deserialize_for_table_txn(
                         &row_bytes,
@@ -3864,6 +3865,8 @@ impl Executor {
                     let mut seen_pks = HashSet::new();
                     for r in &pk_ranges {
                         let entries = txn_mgr.range_scan(txn_id, &tree, r)?;
+                        matched_tuples.reserve(entries.len());
+                        matched_rows.reserve(entries.len());
                         for (pk_bytes, row_bytes) in entries {
                             if !seen_pks.insert(pk_bytes.clone()) {
                                 continue;
@@ -3889,7 +3892,8 @@ impl Executor {
                     )?;
                 } else {
                     let entries = txn_mgr.scan_unlocked(txn_id, &tree)?;
-                    let mut matched_rows = Vec::new();
+                    let mut matched_rows = Vec::with_capacity(entries.len());
+                    matched_tuples.reserve(entries.len());
                     for (pk_bytes, row_bytes) in entries {
                         let tuple = Tuple::deserialize_for_table_txn(
                             &row_bytes,
