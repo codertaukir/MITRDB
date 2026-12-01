@@ -408,6 +408,12 @@ impl Server {
         self.execute_plan_internal(plan)
     }
 
+    /// Normal msg: same as execute_sql but commit_async. Payment use execute_sql Sync.
+    pub fn execute_sql_async(&self, sql: &str) -> Result<ExecutionResult> {
+        let _async = mitrdb_exec::ForceAsyncCommit::new();
+        self.execute_sql(sql)
+    }
+
     pub(crate) fn execute_sql_internal(&self, sql: &str) -> Result<ExecutionResult> {
         GLOBAL_METRICS.record_query();
         let plan = self.query_engine.parse_and_plan(sql)?;
