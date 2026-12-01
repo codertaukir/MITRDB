@@ -479,6 +479,7 @@ struct WalSegmentMeta {
     first_lsn: Option<Lsn>,
     last_lsn: Option<Lsn>,
     flushed_bytes: u64,
+    written_bytes: u64,
     planned_bytes: u64,
 }
 
@@ -990,6 +991,7 @@ impl WalManager {
                     first_lsn: None,
                     last_lsn: None,
                     flushed_bytes: 0,
+                    written_bytes: 0,
                     planned_bytes: 0,
                 }];
                 inner.next_lsn = 1;
@@ -1181,6 +1183,7 @@ impl WalManager {
                 first_lsn: seg_first_lsn,
                 last_lsn: seg_last_lsn,
                 flushed_bytes: offset,
+                written_bytes: offset,
                 planned_bytes: offset,
             });
         }
@@ -1328,6 +1331,7 @@ impl WalManager {
             first_lsn: None,
             last_lsn: None,
             flushed_bytes: 0,
+            written_bytes: 0,
             planned_bytes: 0,
         });
         GLOBAL_METRICS.record_wal_rotation();
@@ -1371,6 +1375,7 @@ impl WalManager {
                     first_lsn: None,
                     last_lsn: None,
                     flushed_bytes: 0,
+                    written_bytes: 0,
                     planned_bytes: 0,
                 });
             }
@@ -1396,6 +1401,7 @@ impl WalManager {
                     first_lsn: None,
                     last_lsn: None,
                     flushed_bytes: 0,
+                    written_bytes: 0,
                     planned_bytes: 0,
                 });
                 GLOBAL_METRICS.record_wal_rotation();
@@ -1521,6 +1527,7 @@ impl WalManager {
                 first_lsn: None,
                 last_lsn: None,
                 flushed_bytes: 0,
+                written_bytes: 0,
                 planned_bytes: 0,
             });
         }
@@ -1547,6 +1554,7 @@ impl WalManager {
                 first_lsn: None,
                 last_lsn: None,
                 flushed_bytes: 0,
+                written_bytes: 0,
                 planned_bytes: 0,
             });
             GLOBAL_METRICS.record_wal_rotation();
@@ -1723,6 +1731,7 @@ impl WalManager {
                             inner.segments.iter_mut().find(|s| s.segment_id == seg_id)
                         {
                             seg.flushed_bytes = seg.flushed_bytes.saturating_add(nbytes);
+                            seg.written_bytes = seg.written_bytes.saturating_add(nbytes);
                         }
                     }
                     if let Some(last) = batch.drained_records.last() {
@@ -1794,7 +1803,7 @@ impl WalManager {
         for (segment_id, start, end) in runs {
             let seg = inner.segments.iter().find(|s| s.segment_id == segment_id);
             let (path, flushed_bytes) = match seg {
-                Some(s) => (s.path.clone(), s.flushed_bytes),
+                Some(s) => (s.path.clone(), s.written_bytes),
                 None => continue,
             };
             let existed = if flushed_bytes > 0 {
@@ -1836,19 +1845,16 @@ impl WalManager {
         }
     }
 
-    fn perform_flush_io(&self, batch: &FlushBatch) -> Result<()> {
+    fn perform_write_io(&self, batch: &FlushBatch) -> Result<()> {
         let mut active_slot = self.active_segment_file.lock();
-
         for seg in &batch.segments {
             if seg.slice_start == seg.slice_end {
                 continue;
             }
-
             let needs_reopen = match active_slot.as_ref() {
                 Some((id, _)) => *id != seg.segment_id,
                 None => true,
             };
-
             if needs_reopen {
                 let file = wal_open_opts()
                     .read(true)
@@ -1864,24 +1870,53 @@ impl WalManager {
                 *active_slot = Some((seg.segment_id, file));
             }
             let file = &mut active_slot.as_mut().unwrap().1;
-            let payload: &[u8] = &batch.arena[seg.slice_start..seg.slice_end];
-            let sync_started = std::time::Instant::now();
-
+            let payload = &batch.arena[seg.slice_start..seg.slice_end];
             file.seek(SeekFrom::Start(seg.prev_flushed_bytes))?;
             if let Err(e) = file.write_all(payload) {
                 let _ = file.set_len(seg.prev_flushed_bytes);
                 *active_slot = None;
                 return Err(e.into());
             }
+        }
+        Ok(())
+    }
+
+    fn perform_sync_io(&self, batch: &FlushBatch) -> Result<()> {
+        let mut active_slot = self.active_segment_file.lock();
+        for seg in &batch.segments {
+            if seg.slice_start == seg.slice_end {
+                continue;
+            }
+            let needs_reopen = match active_slot.as_ref() {
+                Some((id, _)) => *id != seg.segment_id,
+                None => true,
+            };
+            if needs_reopen {
+                let file = wal_open_opts()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&seg.path)?;
+                set_nocow(&file);
+                *active_slot = Some((seg.segment_id, file));
+            }
+            let file = &mut active_slot.as_mut().unwrap().1;
+            let sync_started = std::time::Instant::now();
             if let Err(e) = file.sync_data() {
                 let _ = file.set_len(seg.prev_flushed_bytes);
                 *active_slot = None;
                 return Err(e.into());
             }
-
             GLOBAL_METRICS
                 .record_wal_sync_ns(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
+        Ok(())
+    }
+
+    fn perform_flush_io(&self, batch: &FlushBatch) -> Result<()> {
+        self.perform_write_io(batch)?;
+        self.perform_sync_io(batch)?;
         Ok(())
     }
 
@@ -2003,6 +2038,7 @@ impl WalManager {
             inner.segments[seg_idx].flushed_bytes = prev_flushed_bytes
                 .checked_add(bytes_in_seg)
                 .ok_or_else(|| Error::WalCorrupted("Segment byte count overflow".to_string()))?;
+            inner.segments[seg_idx].written_bytes = inner.segments[seg_idx].flushed_bytes;
             inner.drain_pending(count_in_seg);
             inner.flushed_lsn = max_lsn_in_seg;
             inner.written_lsn = inner.written_lsn.max(max_lsn_in_seg);
