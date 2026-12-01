@@ -277,6 +277,8 @@ Know these before you use MITRDB.
 
 ## Benchmarks
 
+All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers alag hai, see 2026-12-01 evening section. Same disk pe hi compare karo.
+
 All numbers are measured on Linux (4 cores) using release builds. Real-disk numbers are on btrfs, where one fsync takes about 12 ms (measured with `dd oflag=dsync`). Run-to-run spread on real disk is large, so treat them as indicative only.
 
 | Workload | Storage | Result |
@@ -343,7 +345,7 @@ MITRDB is at `v0.1.0` (single-node, Linux-only). Issues, benchmarks, and discuss
 
 Licensed under the Apache License, Version 2.0. See the [LICENSE](LICENSE) file for details.
 
-## 2026-11-30 - Perf + MITRLY Status
+## 2026-11-30 - Perf + MITRLY Status (superseded, see 2026-12-01 evening below - S8/S3/S4/S5 ab done hai)
 Perf: raw insert median 62k rows/sec (58k-65k range), durable 50k, full-scan p50 48.7ms - perf_bench 25000 rows, 50 scans, batch 250.
 Commits: 21551aa batched InsertMany, c779d05 put_pre_locked, 2ad429d lockbook cleanup, 460a455 roadmap docs, clippy clean.
 Soak: PASS 56 rounds 300s, peak RSS 45MB, growth 0MB - data safe, no leak.

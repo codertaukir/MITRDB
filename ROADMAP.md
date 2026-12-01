@@ -54,7 +54,7 @@ Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK 
 
 ## P0: Production Readiness & Memory Safety
 - [x] B+Tree free_btree_page pin safety (caf1b77): Page ko WAL append tak pinned rakha taaki WAL append ke dauran eviction race na bane; WAL failure par safe unpin aur clean error return. `ckpt_reclaim` aur recovery suites pass.
-- [x] `insert_many` par WAL pressure hook: `PhysicalPlan::InsertMany` mein har 64 rows par 16MB pressure check (`relieve_wal_pressure`); `wal_pressure_insert_flush` crash recovery test + `insert_many_wal_pressure_test` rollback test verified (bf0fc73)
+- [x] `insert_many` par WAL pressure hook tha: `PhysicalPlan::InsertMany` mein har 64 rows par 16MB pressure check (`relieve_wal_pressure`) (bf0fc73). 2026-12-01 evening (a2ed872) me exec `insert_many_no_index` se per-64 `relieve` hata diya - batch-500 commit pe WAL flush hota hai, pending ~50KB. Fn `TxnManager::relieve_wal_pressure` abhi bhi hai, call site hata hai. `wal_pressure_insert_flush` + `insert_many_wal_pressure_test` abhi bhi pass.
 - [x] Flush payload single-copy: `collect_flush_work` (`wal.rs`) group-commit leader path refactored to ping-pong arena hand-off; duplicate heap vector allocation eliminated.
 - [x] Bulk DML transient memory profiling: measured per-structure breakdown (~136B write_set, ~136B LockManager, ~248B MVCC store; ~520B/row total transient heap across 5k rows).
 - [x] Btree multi-write remaining edge cases: `free_btree_page`, delete merge/borrow/rebalance_internal error-path isolation aur buffer pool new_page conflict free-page leak guard completely verified across 1700+ injected fault points.
@@ -365,4 +365,5 @@ Freelist: sync_all only on sync(), hot path write+rename, SIGKILL safe, crash te
 ## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
 Done: WAL async prep + split flush + `flush_up_to_written`/`sync_written` (3f90f06, 1dfd037), `commit_async` (26e784b), background 10ms sync via Weak (10a0bd5), `commit_or_abort_async` (c46138b), sync fast-path single-lock (597f449), `insert_async` (1f686df), `execute_sql_async` (b7d404d), `InsertMany` (9c034be), catalog sync_roots fast-path (70519fa), storage `insert_batch_logged` (cc6fd13), exec sorted kvs per-row (a2ed872), clippy clean (4d3feb9).
 Not done: leaf-latch batch (root-lock batch reverted), D1 UPSERT follow-up, soak + data-safety final gate.
+Perf label: M7 62k = perf_bench Sync batch. Evening 75k-126k = insert_many_4core_async_probe Async batch-500. Alag workload, compare mat karo.
 Next (tomorrow): soak_test.sh long run + SIGKILL + power-loss drill + WAL replay + checksum + duplicate-PK/rollback. Perf numbers only after 3-run median.
