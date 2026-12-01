@@ -665,6 +665,41 @@ impl Table<'_> {
         self.insert(row)
     }
 
+    /// Batch insert in schema column order, no SQL parse. Rows: Vec per row in schema order.
+    pub fn insert_many(&self, rows: &[Vec<Value>]) -> Result<usize> {
+        self.check_name()?;
+        let schema = self
+            .server
+            .get_table_schema(&self.name)?
+            .ok_or_else(|| bad(format!("table '{}' not found", self.name)))?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let _fk_guard = self.fk_guard(false)?;
+        let mut all = Vec::with_capacity(rows.len());
+        for values in rows {
+            if values.len() != schema.columns.len() {
+                return Err(bad("insert_many: row len != columns".to_string()));
+            }
+            for (col, v) in schema.columns.iter().zip(values.iter()) {
+                check_value(&self.name, col, v)?;
+            }
+            self.check_fks(&names, values)?;
+            self.check_checks(&names, values)?;
+            all.push(values.clone());
+        }
+        match self.exec_plan(PhysicalPlan::InsertMany { schema, rows: all })? {
+            ExecutionResult::Affected(n) => Ok(n),
+            _ => Ok(rows.len()),
+        }
+    }
+    /// Normal msg batch: InsertMany + commit_async. Payment use insert_many() Sync.
+    pub fn insert_many_async(&self, rows: &[Vec<Value>]) -> Result<usize> {
+        let _async = mitrdb_exec::ForceAsyncCommit::new();
+        self.insert_many(rows)
+    }
+
     /// Insert with auto-increment int primary key (max(pk)+1). Returns (id, affected).
     /// Retries if a concurrent insert grabbed the same id.
     pub fn insert_auto(&self, pk: &str, row: &[(&str, Value)]) -> Result<(i64, usize)> {
