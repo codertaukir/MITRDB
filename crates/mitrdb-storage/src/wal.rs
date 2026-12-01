@@ -1635,6 +1635,123 @@ impl WalManager {
         Ok(lsn)
     }
 
+    pub fn flush_up_to_written(&self, target_lsn: Lsn) -> Result<()> {
+        let flush_started = std::time::Instant::now();
+        let mut inner = self.inner.lock();
+        loop {
+            if target_lsn == 0 || target_lsn <= inner.written_lsn {
+                GLOBAL_METRICS.record_wal_flush_total_ns(
+                    flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+                return Ok(());
+            }
+            if target_lsn >= inner.next_lsn {
+                GLOBAL_METRICS.record_wal_flush_total_ns(
+                    flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+                return Err(Error::WalCorrupted(format!(
+                    "Cannot flush WAL up to unwritten LSN {} (next_lsn is {})",
+                    target_lsn, inner.next_lsn
+                )));
+            }
+            if inner.flush_in_progress {
+                self.flush_cv.wait(&mut inner);
+                continue;
+            }
+            inner.flush_in_progress = true;
+            let latest_appended_lsn = inner.next_lsn.saturating_sub(1);
+            let flush_target = target_lsn.max(latest_appended_lsn);
+            let mut batch = Self::collect_flush_batch(&mut inner, flush_target);
+            drop(inner);
+            let io_result = self.perform_write_io(&batch);
+            inner = self.inner.lock();
+            match io_result {
+                Ok(()) => {
+                    for (seg_id, nbytes) in batch.bytes_by_seg {
+                        if let Some(seg) =
+                            inner.segments.iter_mut().find(|s| s.segment_id == seg_id)
+                        {
+                            seg.written_bytes = seg.written_bytes.saturating_add(nbytes);
+                        }
+                    }
+                    if let Some(last) = batch.drained_records.last() {
+                        inner.written_lsn = inner.written_lsn.max(last.lsn);
+                    }
+                    GLOBAL_METRICS.record_wal_flush();
+                    batch.arena.clear();
+                    if batch.arena.capacity() > ARENA_SHRINK_MIN_CAPACITY {
+                        batch.arena.shrink_to(PENDING_ARENA_INITIAL_CAPACITY);
+                    }
+                    inner.standby_arena = batch.arena;
+                    inner.flush_in_progress = false;
+                    self.flush_cv.notify_all();
+                }
+                Err(e) => {
+                    let drained_bytes: u64 =
+                        batch.drained_records.iter().map(|p| p.len as u64).sum();
+                    let restored_commits: usize = batch
+                        .drained_records
+                        .iter()
+                        .filter(|p| p.is_commit_or_abort)
+                        .count();
+                    inner.pending_base = inner.pending_base.saturating_sub(drained_bytes);
+                    inner.pending_commits += restored_commits;
+                    let current_records = std::mem::take(&mut inner.pending);
+                    inner.pending = batch.drained_records;
+                    inner.pending.extend(current_records);
+                    let current_bytes = std::mem::take(&mut inner.pending_bytes);
+                    batch.arena.extend_from_slice(&current_bytes);
+                    inner.pending_bytes = batch.arena;
+                    inner.flush_in_progress = false;
+                    self.flush_cv.notify_all();
+                    GLOBAL_METRICS.record_wal_flush_total_ns(
+                        flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    pub fn sync_written(&self) -> Result<()> {
+        let (target_lsn, targets) = {
+            let inner = self.inner.lock();
+            let mut v = Vec::new();
+            for seg in &inner.segments {
+                if seg.written_bytes > seg.flushed_bytes {
+                    v.push((seg.segment_id, seg.path.clone(), seg.written_bytes));
+                }
+            }
+            (inner.written_lsn, v)
+        };
+        if targets.is_empty() {
+            return Ok(());
+        }
+        for (_seg_id, path, _target_bytes) in &targets {
+            let file = wal_open_opts()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            let sync_started = std::time::Instant::now();
+            file.sync_data()?;
+            GLOBAL_METRICS
+                .record_wal_sync_ns(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        let mut inner = self.inner.lock();
+        for (seg_id, _path, target_bytes) in targets {
+            if let Some(seg) = inner.segments.iter_mut().find(|s| s.segment_id == seg_id) {
+                if seg.written_bytes >= target_bytes {
+                    seg.flushed_bytes = seg.flushed_bytes.max(target_bytes);
+                }
+            }
+        }
+        inner.flushed_lsn = inner.flushed_lsn.max(target_lsn);
+        GLOBAL_METRICS.record_wal_flush();
+        Ok(())
+    }
+
     pub fn flush_up_to(&self, target_lsn: Lsn) -> Result<()> {
         let profiling = mitrdb_observe::profiling_enabled();
         let started = profiling.then(std::time::Instant::now);
@@ -1677,6 +1794,18 @@ impl WalManager {
                     flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
                 return Ok(());
+            }
+            if target_lsn <= inner.written_lsn {
+                drop(inner);
+                let sync_res = self.sync_written();
+                inner = self.inner.lock();
+                if let Err(e) = sync_res {
+                    GLOBAL_METRICS.record_wal_flush_total_ns(
+                        flush_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                    return Err(e);
+                }
+                continue;
             }
             if target_lsn >= inner.next_lsn {
                 GLOBAL_METRICS.record_wal_flush_total_ns(
@@ -1904,7 +2033,6 @@ impl WalManager {
             let file = &mut active_slot.as_mut().unwrap().1;
             let sync_started = std::time::Instant::now();
             if let Err(e) = file.sync_data() {
-                let _ = file.set_len(seg.prev_flushed_bytes);
                 *active_slot = None;
                 return Err(e.into());
             }
