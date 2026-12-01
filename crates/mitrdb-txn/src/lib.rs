@@ -2792,6 +2792,14 @@ impl TxnManager {
     }
     #[allow(clippy::collapsible_if)]
     pub fn commit(&self, txn_id: TxnId) -> Result<u64> {
+        self.commit_with_durability(txn_id, false)
+    }
+
+    pub fn commit_async(&self, txn_id: TxnId) -> Result<u64> {
+        self.commit_with_durability(txn_id, true)
+    }
+
+    fn commit_with_durability(&self, txn_id: TxnId, is_async: bool) -> Result<u64> {
         let profiling = mitrdb_observe::profiling_enabled();
         let commit_started = profiling.then(std::time::Instant::now);
         let needs_mvcc = {
@@ -2900,7 +2908,11 @@ impl TxnManager {
             };
             // Read-only txn ke paas durable karne ko kuch nahi: commit record buffer mein jata hai, fsync skip.
             let mut flush_res = if has_writes {
-                wal.flush_up_to(lsn)
+                if is_async {
+                    wal.flush_up_to_written(lsn)
+                } else {
+                    wal.flush_up_to(lsn)
+                }
             } else {
                 Ok(())
             };
@@ -2909,14 +2921,23 @@ impl TxnManager {
             if flush_res.is_err() {
                 for attempt in 0..5u32 {
                     std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
-                    flush_res = wal.flush_up_to(lsn);
+                    flush_res = if is_async {
+                        wal.flush_up_to_written(lsn)
+                    } else {
+                        wal.flush_up_to(lsn)
+                    };
                     if flush_res.is_ok() {
                         break;
                     }
                 }
             }
             if let Err(err) = flush_res {
-                if wal.flushed_lsn() < lsn {
+                let durable_lsn = if is_async {
+                    wal.written_lsn()
+                } else {
+                    wal.flushed_lsn()
+                };
+                if durable_lsn < lsn {
                     if let Some(ctx) = self.txn_shard(txn_id).lock().get_mut(&txn_id) {
                         ctx.commit_poisoned = true;
                         ctx.poisoned_commit_lsn = Some(lsn);

@@ -2741,6 +2741,67 @@ mod tests {
     }
 
     #[test]
+    fn test_async_written_then_sync() {
+        let dir = std::env::temp_dir().join(format!("mitrdb_wal_async_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal = WalManager::open_or_create(dir.join("t.wal")).unwrap();
+        let l1 = wal
+            .append_record(LogRecord::new_update(
+                0,
+                1,
+                0,
+                1,
+                0,
+                b"v1".to_vec(),
+                Vec::new(),
+            ))
+            .unwrap();
+        let l2 = wal
+            .append_record(LogRecord::new_update(
+                0,
+                1,
+                0,
+                1,
+                0,
+                b"v2".to_vec(),
+                Vec::new(),
+            ))
+            .unwrap();
+        let l3 = wal.append_record(LogRecord::new_commit(0, 1, l2)).unwrap();
+        // Async: sirf write, flushed peeche rahega
+        wal.flush_up_to_written(l3).unwrap();
+        assert_eq!(wal.written_lsn(), l3);
+        assert!(
+            wal.flushed_lsn() < l3,
+            "flushed should lag written after async, flushed={} written={}",
+            wal.flushed_lsn(),
+            wal.written_lsn()
+        );
+        // Sync: ab disk pe jayega, barabar ho jayega
+        wal.sync_written().unwrap();
+        assert_eq!(wal.flushed_lsn(), l3);
+        assert_eq!(wal.written_lsn(), l3);
+        // Sync commit Async ke baad bhi sahi: dobara write nahi, sirf sync
+        let l4 = wal
+            .append_record(LogRecord::new_update(
+                0,
+                1,
+                0,
+                1,
+                0,
+                b"v3".to_vec(),
+                Vec::new(),
+            ))
+            .unwrap();
+        wal.flush_up_to(l4).unwrap();
+        assert_eq!(wal.flushed_lsn(), l4);
+        assert_eq!(wal.written_lsn(), l4);
+        let _ = l1;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_wal_append_flush_and_read_all() {
         let temp_dir =
             std::env::temp_dir().join(format!("mitrdb_wal_test1_{}", std::process::id()));
