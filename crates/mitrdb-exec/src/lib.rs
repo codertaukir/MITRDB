@@ -4381,6 +4381,17 @@ impl Executor {
             .iter()
             .map(|&i| schema.columns[i].name.clone())
             .collect();
+        if sort_keys.is_empty()
+            && limit.is_none()
+            && offset == 0
+            && projection.len() == schema.columns.len()
+            && projection.iter().enumerate().all(|(i, &p)| p == i)
+        {
+            return Ok(ExecutionResult::Rows {
+                columns,
+                rows: tuples,
+            });
+        }
 
         if limit == Some(0) || offset >= tuples.len() {
             return Ok(ExecutionResult::Rows {
