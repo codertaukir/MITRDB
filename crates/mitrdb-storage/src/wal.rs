@@ -1752,6 +1752,21 @@ impl WalManager {
         Ok(())
     }
 
+    pub fn spawn_background_sync(self: &std::sync::Arc<Self>) {
+        let weak = std::sync::Arc::downgrade(self);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let Some(mgr) = weak.upgrade() else {
+                    break;
+                };
+                if mgr.written_lsn() > mgr.flushed_lsn() {
+                    let _ = mgr.sync_written();
+                }
+            }
+        });
+    }
+
     pub fn flush_up_to(&self, target_lsn: Lsn) -> Result<()> {
         let profiling = mitrdb_observe::profiling_enabled();
         let started = profiling.then(std::time::Instant::now);

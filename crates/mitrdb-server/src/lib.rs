@@ -183,6 +183,7 @@ impl Server {
             wal_path,
             max_segment_bytes,
         )?);
+        wal.spawn_background_sync();
         let bpm = Arc::new(BufferPoolManager::new(disk.clone(), pool_size));
         let recovery = Arc::new(RecoveryManager::new(wal.clone(), bpm.clone()));
         let report = recovery.recover()?;
