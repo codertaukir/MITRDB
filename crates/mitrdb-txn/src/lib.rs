@@ -2453,6 +2453,132 @@ impl TxnManager {
         result
     }
 
+    pub fn put_batch_pre_locked(
+        &self,
+        txn_id: TxnId,
+        tree: &Arc<BPlusTree>,
+        kvs: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<usize> {
+        if kvs.is_empty() {
+            return Ok(0);
+        }
+        let (isolation, read_ts) = {
+            let txns = self.txn_shard(txn_id).lock();
+            let ctx = txns.get(&txn_id).ok_or_else(|| {
+                Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
+            })?;
+            if ctx.state != TxnState::Active {
+                return Err(Error::TransactionError(format!(
+                    "Transaction {} is not active",
+                    txn_id
+                )));
+            }
+            (ctx.isolation, ctx.read_ts)
+        };
+        for (key, _) in kvs {
+            let skey = Self::scoped_key(tree, key);
+            let versions = self.mvcc_shard(&skey).lock();
+            if let Some(chain) = versions.get(&skey) {
+                if let Some(latest) = chain.last() {
+                    if latest.xmin != txn_id {
+                        let xmin = latest.xmin;
+                        let writer = self.txn_shard(xmin).lock().get(&xmin).map(|c| {
+                            (
+                                c.state.clone(),
+                                c.in_rollback,
+                                match c.state {
+                                    TxnState::Committed { commit_ts } => Some(commit_ts),
+                                    _ => None,
+                                },
+                            )
+                        });
+                        if let Some((wstate, in_rb, cts)) = writer {
+                            match wstate {
+                                TxnState::Active | TxnState::Committing => {
+                                    return Err(Error::WriteConflict(format!(
+                                        "Key modified by active/committing transaction {}",
+                                        xmin
+                                    )));
+                                }
+                                TxnState::Aborted if in_rb => {
+                                    return Err(Error::WriteConflict(format!(
+                                        "Key modified by rolling-back transaction {}",
+                                        xmin
+                                    )));
+                                }
+                                TxnState::Committed { .. }
+                                    if isolation != IsolationLevel::ReadCommitted
+                                        && cts.map(|ts| ts > read_ts).unwrap_or(false) =>
+                                {
+                                    return Err(Error::WriteConflict(format!(
+                                        "First-committer-wins conflict with transaction {}",
+                                        xmin
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut last_lsn = {
+            let txns = self.txn_shard(txn_id).lock();
+            txns.get(&txn_id).map(|c| c.last_lsn).unwrap_or(0)
+        };
+        for (key, val) in kvs {
+            let skey = Self::scoped_key(tree, key);
+            let mut versions = self.mvcc_shard(&skey).lock();
+            let chain = versions.entry(skey.clone()).or_default();
+            if let Some(prev) = chain.last_mut() {
+                if prev.xmax.is_none() {
+                    if prev.xmin == txn_id {
+                        prev.value = Some(val.clone());
+                    } else {
+                        prev.xmax = Some(txn_id);
+                        chain.push(VersionedValue {
+                            xmin: txn_id,
+                            xmax: None,
+                            value: Some(val.clone()),
+                        });
+                    }
+                } else {
+                    chain.push(VersionedValue {
+                        xmin: txn_id,
+                        xmax: None,
+                        value: Some(val.clone()),
+                    });
+                }
+            } else {
+                chain.push(VersionedValue {
+                    xmin: txn_id,
+                    xmax: None,
+                    value: Some(val.clone()),
+                });
+            }
+            versions.index_tree_key(Self::tree_scope_prefix(tree), key);
+        }
+        let slices: Vec<_> = kvs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let inserted = tree.insert_batch_logged(txn_id, &mut last_lsn, &slices)?;
+        {
+            let mut txns = self.txn_shard(txn_id).lock();
+            if let Some(ctx) = txns.get_mut(&txn_id) {
+                ctx.last_lsn = last_lsn;
+                for (key, _) in kvs.iter().take(inserted) {
+                    ctx.write_set.push(UndoAction::BTreeKey {
+                        tree: tree.clone(),
+                        key: key.clone(),
+                        old_value: None,
+                    });
+                }
+            }
+        }
+        Ok(inserted)
+    }
+
     pub fn delete(&self, txn_id: TxnId, tree: &Arc<BPlusTree>, key: &[u8]) -> Result<bool> {
         let (isolation, read_ts) = self.ensure_active_txn_info(txn_id)?;
         let skey = Self::scoped_key(tree, key);

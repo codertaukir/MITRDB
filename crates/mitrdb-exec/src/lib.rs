@@ -3401,14 +3401,15 @@ impl Executor {
         lock_targets.dedup_by(|a, b| a.1 == b.1);
         txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
         let batch_mark = txn_mgr.write_mark(txn_id)?;
-        for (inserted, values) in rows.iter().enumerate() {
-            if inserted % 64 == 63 {
-                txn_mgr.relieve_wal_pressure(WAL_PRESSURE_LIMIT_BYTES)?;
-            }
-            let pk_bytes = &all_pks[inserted];
+        let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows.len());
+        for (i, values) in rows.iter().enumerate() {
             let row_bytes = Tuple::serialize_txn(values, txn_mgr, txn_id)?;
+            kvs.push((all_pks[i].clone(), row_bytes));
+        }
+        kvs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (pk_bytes, row_bytes) in kvs.iter() {
             if txn_mgr
-                .put_pre_locked(txn_id, &tree, pk_bytes, &row_bytes)?
+                .put_pre_locked(txn_id, &tree, pk_bytes, row_bytes)?
                 .is_some()
             {
                 txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
