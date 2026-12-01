@@ -527,6 +527,7 @@ struct WalInner {
     max_segment_bytes: u64,
     next_lsn: Lsn,
     flushed_lsn: Lsn,
+    written_lsn: Lsn,
     pending: Vec<PendingRecord>,
     /// Contiguous serialized bytes of all `pending` records, in LSN order.
     /// Invariant: `pending[0].start == pending_base` and the arena holds exactly
@@ -661,6 +662,7 @@ impl WalManager {
                 max_segment_bytes,
                 next_lsn: 1,
                 flushed_lsn: 0,
+                written_lsn: 0,
                 pending: Vec::new(),
                 pending_bytes: Vec::with_capacity(PENDING_ARENA_INITIAL_CAPACITY),
                 standby_arena: Vec::with_capacity(PENDING_ARENA_INITIAL_CAPACITY),
@@ -992,6 +994,7 @@ impl WalManager {
                 }];
                 inner.next_lsn = 1;
                 inner.flushed_lsn = 0;
+                inner.written_lsn = 0;
                 inner.checkpoint_meta = None;
                 self.ckpt_full_image_threshold
                     .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1204,6 +1207,7 @@ impl WalManager {
                 .checked_add(1)
                 .ok_or_else(|| Error::WalCorrupted("LSN overflow".to_string()))?;
             inner.flushed_lsn = max_lsn;
+            inner.written_lsn = inner.written_lsn.max(max_lsn);
             inner.segments = scanned_segments;
             inner.checkpoint_meta = ckpt_meta;
             self.ckpt_full_image_threshold.store(
@@ -1227,6 +1231,10 @@ impl WalManager {
 
     pub fn flushed_lsn(&self) -> Lsn {
         self.inner.lock().flushed_lsn
+    }
+
+    pub fn written_lsn(&self) -> Lsn {
+        self.inner.lock().written_lsn
     }
 
     pub fn max_segment_bytes(&self) -> u64 {
@@ -1719,6 +1727,7 @@ impl WalManager {
                     }
                     if let Some(last) = batch.drained_records.last() {
                         inner.flushed_lsn = inner.flushed_lsn.max(last.lsn);
+                        inner.written_lsn = inner.written_lsn.max(last.lsn);
                     }
                     GLOBAL_METRICS.record_wal_flush();
 
@@ -1899,6 +1908,7 @@ impl WalManager {
         }
         inner.drain_pending(drained);
         inner.flushed_lsn = max_lsn;
+        inner.written_lsn = inner.written_lsn.max(max_lsn);
         GLOBAL_METRICS.record_wal_flush();
     }
 
@@ -1995,6 +2005,7 @@ impl WalManager {
                 .ok_or_else(|| Error::WalCorrupted("Segment byte count overflow".to_string()))?;
             inner.drain_pending(count_in_seg);
             inner.flushed_lsn = max_lsn_in_seg;
+            inner.written_lsn = inner.written_lsn.max(max_lsn_in_seg);
             GLOBAL_METRICS.record_wal_flush();
         }
 
