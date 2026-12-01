@@ -9,7 +9,7 @@ Status tracker. `[x]` = done and measured/tested, `[ ]` = pending.
 - **Kya support hai** -> [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 - **Ye file** -> kya bana, kis commit me, kitna measure hua. `[x]` = done + tested.
 
-Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK IN). Phase E me docs + final gate baaki.
+Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK IN) + UUID native DONE + vacuum-insert profiling DONE. Phase E me docs + final gate baaki.
 
 ## Done
 - [x] Crash recovery ARIES local CLR anomaly & split reconciliation (19ebf03): local CLR updates se page LSN advance hone par contiguous backward undo slices ko stale samajhne ka bug fix kiya (`generated_clrs` tracking). Page splits/churn se skipped uncommitted records ko capture karne ke liye `SkippedUndo` mechanism add kiya aur `Server::open` mein `catalog.all_table_trees()` ke zariye post-recovery B+Tree key reconciliation implement ki. `ckpt_reclaim` aur `v1_group_f_server_tests` 100% pass, insert throughput ~52k rows/sec maintain raha.
@@ -164,7 +164,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] D1. UPSERT: `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING` + Table API `upsert()` [DONE probe d1_upsert_probe 2/2, commit 2d49f81] Doc S8, push registrations / privacy settings
 - [x] D2. Partial unique index: `CREATE UNIQUE INDEX ... WHERE col IS NULL` (revoked_at IS NULL) [DONE probe d2_partial_unique_probe 3/3, commit de3b316] Doc S3
 - [x] D3. ENUM: CHECK `IN ('a','b')` on TEXT [DONE probe d3_enum_check_in 2/2: Table add_check_in + ORM check="in (...)" pass, invalid rejected, NULL passes, IN + other check both enforced, comma/quote values ok] Doc S2
-- [x] D4. Native UUID (16-byte BYTES + helpers) — DEFERRED, LOW: app TEXT UUID use karegi. Doc S1
+- [x] D4. Native UUID (16-byte, canonical text, byte-ordered index) - DONE commit e5c20d3, 13 tests PASS (codec 2, core 3, sql 8). Doc S1
 - [x] D5. Composite FK: SKIP (doc mein nahi chahiye). FK CASCADE already done (Session 2)
 
 ### Phase E: Release
@@ -314,11 +314,12 @@ Verify rule har perf patch ke liye: 3-run median + duplicate-PK test + soak PASS
 ### MITRLY Full Upgrade - status 2026-11-30
 MUST done: M1 large BYTES (256 KiB inline, 128 MiB streaming BLOB), M2 per-request sessions, M3 unique TEXT + many NULL, M7 InsertMany, M8 crash recovery CLR, M9 Tokio sync API
 MUST done: M1-M10 sab done - M4/M5 C1/C2, M6 SAVEPOINT c36e383, M10 C4
-SHOULD done: S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 deferred TEXT UUID
+SHOULD done: S1/S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 DONE native UUID
 NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - backend inka wait nahi karta
 
 ### Next
-- S8 UPSERT D1 finish karo, uske baad S4 + S7 confirm karo
+- Vacuum-insert profiling DONE: vacuum helps scan (53ms vs 230ms) but not insert, re-insert 2.1k rows/s with/without vacuum, bottleneck is delete + re-insert path
+- Next: delete + re-insert path profile karo, vacuum_bench skip-vacuum control already proves vacuum innocent
 - M10: 70+ tables sync boot time measure karo
 - Koi bhi perf patch docs ke bina commit nahi hoga
 
@@ -339,7 +340,7 @@ MUST:
 - [x] M10 Sync 70+ tables - C4 done, first70 211.6ms, idempotent 2.1ms, O(n)
 
 SHOULD:
-- [ ] S1 Native UUID - DEFERRED, app TEXT UUID use karegi, engine kaam nahi
+- [x] S1 Native UUID - DONE, native UUID type, engine does it, 13 tests PASS
 - [x] S2 ENUM / CHECK IN - D3 done, Table add_check_in + ORM check="in (...)"
 - [x] S3 Partial unique WHERE revoked_at IS NULL - D2 done de3b316
 - [x] S4 Composite index 2-4 cols - 5579daa + planner leftmost-prefix a4ef1a6 done
@@ -352,3 +353,8 @@ SHOULD:
 
 Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred. Sirf DB ka kaam hai.
 
+
+## 2026-12-01 - Perf + UUID + Vacuum
+Perf: perf_bench 100k rows - 80k rows/s on /tmp (tmpfs), 52k rows/s on $HOME disk, same code, diff is disk not code. CPU 800MHz throttled, scan 196ms tmpfs vs 231ms disk.
+UUID: native UUID DONE, commit e5c20d3, 13 tests PASS, no INT perf regression (stash test 51k with UUID, 51k without).
+Vacuum: 100k insert + 50k delete + vacuum - VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum. Re-insert 2.1k rows/s both ways.
