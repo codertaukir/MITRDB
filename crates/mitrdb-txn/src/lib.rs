@@ -2794,7 +2794,18 @@ impl TxnManager {
     pub fn commit(&self, txn_id: TxnId) -> Result<u64> {
         let profiling = mitrdb_observe::profiling_enabled();
         let commit_started = profiling.then(std::time::Instant::now);
-        let shards = self.lock_all_mvcc_shards();
+        let needs_mvcc = {
+            let peek = self.txn_shard(txn_id).lock();
+            let ctx = peek.get(&txn_id).ok_or_else(|| {
+                Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
+            })?;
+            ctx.isolation == IsolationLevel::Serializable && !ctx.write_set.is_empty()
+        };
+        let shards = if needs_mvcc {
+            Some(self.lock_all_mvcc_shards())
+        } else {
+            None
+        };
         let txn_lock_started = std::time::Instant::now();
         let mut txns = self.lock_all_txn_shards();
         GLOBAL_METRICS.record_txn_mutex_wait_ns(
@@ -2802,7 +2813,7 @@ impl TxnManager {
         );
         let txn_lock_hold_started = std::time::Instant::now();
 
-        let (isolation, read_ts, has_writes, read_keys, read_ranges, last_lsn) = {
+        let (isolation, read_ts, has_writes, last_lsn) = {
             let ctx = txns.get(&txn_id).ok_or_else(|| {
                 Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
             })?;
@@ -2816,13 +2827,24 @@ impl TxnManager {
                 ctx.isolation,
                 ctx.read_ts,
                 !ctx.write_set.is_empty(),
-                ctx.read_keys.clone(),
-                ctx.read_ranges.clone(),
                 ctx.last_lsn,
             )
         };
 
         if isolation == IsolationLevel::Serializable && has_writes {
+            let shards_vec;
+            let shards = if let Some(s) = shards.as_ref() {
+                s
+            } else {
+                shards_vec = self.lock_all_mvcc_shards();
+                &shards_vec
+            };
+            let (read_keys, read_ranges) = {
+                let ctx = txns.get(&txn_id).ok_or_else(|| {
+                    Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
+                })?;
+                (ctx.read_keys.clone(), ctx.read_ranges.clone())
+            };
             for skey in &read_keys {
                 if let Some(chain) = shards[lock_shard_idx(skey)].get(skey)
                     && Self::has_concurrent_committed_modification(chain, txn_id, read_ts, &txns)
@@ -3092,7 +3114,7 @@ impl TxnManager {
 
     /// Number of undo entries so far; used as a statement-rollback mark.
     pub fn write_mark(&self, txn_id: TxnId) -> Result<usize> {
-        let txns = self.lock_all_txn_shards();
+        let txns = self.txn_shard(txn_id).lock();
         let ctx = txns
             .get(&txn_id)
             .ok_or_else(|| Error::TransactionError(format!("Unknown transaction ID {}", txn_id)))?;

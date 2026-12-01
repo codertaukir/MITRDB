@@ -3358,6 +3358,7 @@ impl Executor {
         lock_targets.sort_by(|a, b| a.1.cmp(&b.1));
         lock_targets.dedup_by(|a, b| a.1 == b.1);
         txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
+        let batch_mark = txn_mgr.write_mark(txn_id)?;
         for (inserted, values) in rows.iter().enumerate() {
             if inserted % 64 == 63 {
                 txn_mgr.relieve_wal_pressure(WAL_PRESSURE_LIMIT_BYTES)?;
@@ -3368,6 +3369,7 @@ impl Executor {
                 .put_pre_locked(txn_id, &tree, pk_bytes, &row_bytes)?
                 .is_some()
             {
+                txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
                 return Err(Error::WriteConflict(format!(
                     "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
                     schema.name
@@ -3429,6 +3431,27 @@ impl Executor {
                 lock_targets.push((idx_tree, idx_key.clone()));
             }
             txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
+        }
+
+        if idx_writes.is_empty() {
+            let mark = txn_mgr.write_mark(txn_id)?;
+            if txn_mgr
+                .put_pre_locked(txn_id, &tree, &pk_bytes, &row_bytes)?
+                .is_some()
+            {
+                txn_mgr.rollback_to_mark(txn_id, mark)?;
+                return Err(Error::WriteConflict(format!(
+                    "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
+                    schema.name
+                )));
+            }
+            if let Some(started) = insert_started {
+                mitrdb_observe::record_profile_duration(
+                    mitrdb_observe::ProfilePhase::InsertExecution,
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+            }
+            return Ok(ExecutionResult::Affected(1));
         }
 
         if txn_mgr.get(txn_id, &tree, &pk_bytes)?.is_some() {

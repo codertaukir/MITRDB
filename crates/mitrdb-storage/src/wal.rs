@@ -22,7 +22,7 @@ const PENDING_ARENA_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Above this capacity an emptied arena is shrunk back (a bulk statement can grow it to tens of MB).
 const ARENA_SHRINK_MIN_CAPACITY: usize = 4 * 1024 * 1024;
 /// Default max adaptive group-commit linger window (2 ms).
-const DEFAULT_GROUP_COMMIT_LINGER_MICROS: u64 = 5_000;
+const DEFAULT_GROUP_COMMIT_LINGER_MICROS: u64 = 200;
 /// Default max commit records coalesced before flushing immediately without waiting.
 const DEFAULT_GROUP_COMMIT_MAX_BATCH: usize = 64;
 /// If commits arrive within this horizon, treat traffic as an active burst eligible for linger coalescing.
