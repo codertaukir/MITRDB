@@ -87,7 +87,7 @@ All results are observations from a small number of runs, not guarantees. Every 
 - Concurrency: per-request sessions required under Tokio, do not share one session across tasks. Single-node, Linux only, umask 077.
 - Unique: many NULLs allowed, concurrent NULL unique writers serialize.
 - Transactions: BEGIN/COMMIT/ROLLBACK + statement atomicity, SAVEPOINT not yet supported.
-- UPSERT: ON CONFLICT not yet in parser, D1 in-progress - use InsertMany + app-side conflict handling till then.
+- UPSERT: DONE, D1 2d49f81, probe 2/2, see UPSERT line above.
 - Indexes: secondary + composite PK supported, composite secondary + LIKE prefix range to be confirmed.
 - FK / partial unique / ENUM / native UUID: not enforced in engine, app-enforced via TEXT + checks.
 
