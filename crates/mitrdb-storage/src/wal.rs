@@ -2058,8 +2058,45 @@ impl WalManager {
     }
 
     fn perform_flush_io(&self, batch: &FlushBatch) -> Result<()> {
-        self.perform_write_io(batch)?;
-        self.perform_sync_io(batch)?;
+        let mut active_slot = self.active_segment_file.lock();
+        for seg in &batch.segments {
+            if seg.slice_start == seg.slice_end {
+                continue;
+            }
+            let needs_reopen = match active_slot.as_ref() {
+                Some((id, _)) => *id != seg.segment_id,
+                None => true,
+            };
+            if needs_reopen {
+                let file = wal_open_opts()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&seg.path)?;
+                set_nocow(&file);
+                if !seg.existed_before {
+                    set_nocow(&file);
+                    sync_parent_dir(&seg.path)?;
+                }
+                *active_slot = Some((seg.segment_id, file));
+            }
+            let file = &mut active_slot.as_mut().unwrap().1;
+            let payload = &batch.arena[seg.slice_start..seg.slice_end];
+            let sync_started = std::time::Instant::now();
+            file.seek(SeekFrom::Start(seg.prev_flushed_bytes))?;
+            if let Err(e) = file.write_all(payload) {
+                let _ = file.set_len(seg.prev_flushed_bytes);
+                *active_slot = None;
+                return Err(e.into());
+            }
+            if let Err(e) = file.sync_data() {
+                *active_slot = None;
+                return Err(e.into());
+            }
+            GLOBAL_METRICS
+                .record_wal_sync_ns(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
         Ok(())
     }
 
