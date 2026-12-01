@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 
 use mitrdb_common::{Error, Lsn, MAGIC_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageId, Result, TxnId};
@@ -129,6 +130,7 @@ impl DiskManager {
                 .create(true)
                 .truncate(true)
                 .open(&tmp_path)?;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
             file.write_all(&buf)?;
         }
         std::fs::rename(&tmp_path, freelist_path)?;
