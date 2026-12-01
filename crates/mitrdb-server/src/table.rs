@@ -659,6 +659,12 @@ impl Table<'_> {
         }
     }
 
+    /// Normal msg: WAL write now, fsync background (10ms). Payment/important use insert() Sync.
+    pub fn insert_async(&self, row: &[(&str, Value)]) -> Result<usize> {
+        let _async = mitrdb_exec::ForceAsyncCommit::new();
+        self.insert(row)
+    }
+
     /// Insert with auto-increment int primary key (max(pk)+1). Returns (id, affected).
     /// Retries if a concurrent insert grabbed the same id.
     pub fn insert_auto(&self, pk: &str, row: &[(&str, Value)]) -> Result<(i64, usize)> {

@@ -23,6 +23,25 @@ use mitrdb_query::{
 };
 use mitrdb_txn::{IsolationLevel, KeyBound, KeyRange, LockKey, LockMode, TxnManager};
 
+thread_local! {
+    static FORCE_ASYNC_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// While alive, autocommit on this thread uses commit_async. Payment/important must NOT use this.
+pub struct ForceAsyncCommit(bool);
+impl ForceAsyncCommit {
+    pub fn new() -> Self {
+        ForceAsyncCommit(FORCE_ASYNC_COMMIT.with(|c| c.replace(true)))
+    }
+}
+impl Drop for ForceAsyncCommit {
+    fn drop(&mut self) {
+        FORCE_ASYNC_COMMIT.with(|c| c.set(self.0));
+    }
+}
+fn is_async_forced() -> bool {
+    FORCE_ASYNC_COMMIT.with(|c| c.get())
+}
+
 const MULTI_PK_TAG: u8 = 0xFF;
 /// Index head value whose PK list continues in overflow keys: [tag][n_overflow u16 LE][first chunk].
 const CHUNKED_PK_TAG: u8 = 0xFD;
@@ -2880,6 +2899,9 @@ impl Executor {
     /// A failed commit must not leak the txn (and its locks): roll it back, keep the original error.
     /// abort() refuses non-Active txns (poisoned / already committed); that Err is ignored on purpose.
     fn commit_or_abort(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
+        if is_async_forced() {
+            return Self::commit_or_abort_async(txn_mgr, tid);
+        }
         match txn_mgr.commit(tid) {
             Ok(ts) => Ok(ts),
             Err(e) => {
