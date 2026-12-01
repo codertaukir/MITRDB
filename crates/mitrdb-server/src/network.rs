@@ -1100,6 +1100,28 @@ fn json_string(s: &str) -> String {
     out
 }
 
+fn uuid_canonical(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 fn value_json(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -1113,6 +1135,7 @@ fn value_json(value: &Value) -> String {
             let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(r#"{{"type":"bytes","hex":{}}}"#, json_string(&hex))
         }
+        Value::Uuid(b) => json_string(&uuid_canonical(b)),
         Value::BlobRef(head, total, crc) => {
             format!(
                 r#"{{"type":"blob_ref","head_page_id":{head},"total_len":{total},"payload_crc32c":{crc}}}"#

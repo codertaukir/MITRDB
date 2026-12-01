@@ -17,6 +17,7 @@ pub enum DataType {
     Bytes,
     Timestamp,
     Float,
+    Uuid,
 }
 
 impl DataType {
@@ -28,6 +29,7 @@ impl DataType {
             DataType::Bytes => 4,
             DataType::Timestamp => 5,
             DataType::Float => 6,
+            DataType::Uuid => 7,
         }
     }
 
@@ -39,6 +41,7 @@ impl DataType {
             4 => Ok(DataType::Bytes),
             5 => Ok(DataType::Timestamp),
             6 => Ok(DataType::Float),
+            7 => Ok(DataType::Uuid),
             _ => Err(Error::PageCorrupted(format!(
                 "Invalid catalog column type tag: {}",
                 v

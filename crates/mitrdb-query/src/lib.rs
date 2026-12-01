@@ -55,6 +55,7 @@ pub enum Value {
     Bool(bool),
     Bytes(Vec<u8>),
     Float(F64),
+    Uuid([u8; 16]),
     /// Streaming BLOB ref (TUPLE_TAG_OVERFLOW_BLOB=9). Plain fields, no storage dep — avoids query->storage cycle.
     /// (head_page_id, total_len, payload_crc32c) — same layout as OverflowDescriptorV2::to_bytes.
     BlobRef(u64, u64, u32),
@@ -90,6 +91,11 @@ impl Value {
                 out.extend_from_slice(&k.to_be_bytes());
                 out
             }
+            Value::Uuid(b) => {
+                let mut out = vec![7];
+                out.extend_from_slice(b);
+                out
+            }
             Value::BlobRef(head, total, crc) => {
                 let mut out = vec![6];
                 out.extend_from_slice(&head.to_be_bytes());
@@ -99,6 +105,54 @@ impl Value {
             }
             Value::Param(_) => vec![255],
         }
+    }
+}
+
+impl Value {
+    pub fn uuid_from_str(s: &str) -> Option<[u8; 16]> {
+        let b = s.as_bytes();
+        if b.len() != 36 {
+            return None;
+        }
+        if b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+            return None;
+        }
+        let hex = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut hex_chars = [0u8; 32];
+        let mut j = 0usize;
+        for &c in b.iter() {
+            if c == b'-' {
+                continue;
+            }
+            hex_chars[j] = c;
+            j += 1;
+        }
+        if j != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for (dst, pair) in out.iter_mut().zip(hex_chars.chunks(2)) {
+            *dst = (hex(pair[0])? << 4) | hex(pair[1])?;
+        }
+        Some(out)
+    }
+    pub fn uuid_to_string(b: &[u8; 16]) -> String {
+        let h = |v: u8| -> String { format!("{:02x}", v) };
+        let mut s = String::with_capacity(36);
+        for (i, &byte) in b.iter().enumerate() {
+            if i == 4 || i == 6 || i == 8 || i == 10 {
+                s.push('-');
+            }
+            s.push_str(&h(byte));
+        }
+        s
     }
 }
 
@@ -1282,6 +1336,42 @@ impl QueryEngine {
         )))
     }
 
+    fn coerce_value_for_type(expected: DataType, col_name: &str, val: Value) -> Result<Value> {
+        if expected == DataType::Uuid
+            && let Value::Text(s) = &val
+        {
+            let b = Value::uuid_from_str(s).ok_or_else(|| {
+                Error::TransactionError(format!("invalid UUID '{}' for column '{}'", s, col_name))
+            })?;
+            return Ok(Value::Uuid(b));
+        }
+        Ok(val)
+    }
+
+    fn coerce_value_for_column(col: &ColumnDef, val: Value) -> Result<Value> {
+        Self::coerce_value_for_type(col.data_type, &col.name, val)
+    }
+
+    fn coerce_join_literal(
+        src: &JoinProjSource,
+        left_schema: &TableSchema,
+        right_schema: &TableSchema,
+        val: Value,
+    ) -> Result<Value> {
+        match src {
+            JoinProjSource::Left(idx) => Self::coerce_value_for_type(
+                left_schema.columns[*idx].data_type,
+                &left_schema.columns[*idx].name,
+                val,
+            ),
+            JoinProjSource::Right(idx) => Self::coerce_value_for_type(
+                right_schema.columns[*idx].data_type,
+                &right_schema.columns[*idx].name,
+                val,
+            ),
+        }
+    }
+
     fn validate_column_value(table_name: &str, col: &ColumnDef, val: &Value) -> Result<()> {
         match val {
             Value::Null => {
@@ -1301,6 +1391,7 @@ impl QueryEngine {
             Value::Bytes(_) if col.data_type == DataType::Bytes => Ok(()),
             Value::BlobRef(_, _, _) if col.data_type == DataType::Bytes => Ok(()),
             Value::Float(f) if col.data_type == DataType::Float && !f.0.is_nan() => Ok(()),
+            Value::Uuid(_) if col.data_type == DataType::Uuid => Ok(()),
             _ => Err(Error::TransactionError(format!(
                 "Type mismatch for column '{}.{}': expected {:?}",
                 table_name, col.name, col.data_type
@@ -1389,21 +1480,23 @@ impl QueryEngine {
                 let schema = self.catalog.get_table_schema(&table_name)?.ok_or_else(|| {
                     Error::TransactionError(format!("Table '{}' not found", table_name))
                 })?;
-                let rows: Vec<Vec<Value>> = if schema.columns.iter().any(|c| c.is_dropped()) {
+                let mut rows: Vec<Vec<Value>> = if schema.columns.iter().any(|c| c.is_dropped()) {
                     rows.into_iter()
                         .map(|r| Self::pad_dropped(&schema, r))
                         .collect()
                 } else {
                     rows
                 };
-                for values in &rows {
+                for values in &mut rows {
                     if values.len() != schema.columns.len() {
                         return Err(Error::TransactionError(format!(
                             "Column count mismatch on INSERT into '{}'",
                             table_name
                         )));
                     }
-                    for (col, val) in schema.columns.iter().zip(values.iter()) {
+                    for (col, val) in schema.columns.iter().zip(values.iter_mut()) {
+                        let taken = std::mem::replace(val, Value::Null);
+                        *val = Self::coerce_value_for_column(col, taken)?;
                         Self::validate_column_value(&table_name, col, val)?;
                     }
                 }
@@ -1447,7 +1540,7 @@ impl QueryEngine {
                     }
                     let mut values = vec![Value::Null; schema.columns.len()];
                     for (pos, v) in positions.iter().zip(row) {
-                        values[*pos] = v;
+                        values[*pos] = Self::coerce_value_for_column(&schema.columns[*pos], v)?;
                     }
                     for (col, v) in schema.columns.iter().zip(values.iter()) {
                         Self::validate_column_value(&table_name, col, v)?;
@@ -1485,7 +1578,8 @@ impl QueryEngine {
                     }
                     for (name, v) in cols.iter().zip(values.iter()) {
                         let idx = Self::resolve_column_index(&schema, name)?;
-                        full[idx] = v.to_owned();
+                        full[idx] =
+                            Self::coerce_value_for_column(&schema.columns[idx], v.to_owned())?;
                     }
                 } else {
                     if values.len() != schema.columns.len() {
@@ -1496,7 +1590,9 @@ impl QueryEngine {
                     }
                     full = values.to_owned();
                 }
-                for (col, val) in schema.columns.iter().zip(full.iter()) {
+                for (col, val) in schema.columns.iter().zip(full.iter_mut()) {
+                    let taken = std::mem::replace(val, Value::Null);
+                    *val = Self::coerce_value_for_column(col, taken)?;
                     Self::validate_column_value(&table_name, col, val)?;
                 }
                 let mut conflict_idx = Vec::with_capacity(conflict_cols.len());
@@ -1516,8 +1612,10 @@ impl QueryEngine {
                             UpsertValue::Excluded(Self::resolve_column_index(&schema, &col)?)
                         }
                         UpsertRhs::Literal(v) => {
-                            Self::validate_column_value(&table_name, &schema.columns[ti], &v)?;
-                            UpsertValue::Literal(v.to_owned())
+                            let cv =
+                                Self::coerce_value_for_column(&schema.columns[ti], v.to_owned())?;
+                            Self::validate_column_value(&table_name, &schema.columns[ti], &cv)?;
+                            UpsertValue::Literal(cv)
                         }
                     };
                     bound.push((ti, v));
@@ -1534,7 +1632,7 @@ impl QueryEngine {
                 let schema = self.catalog.get_table_schema(&table_name)?.ok_or_else(|| {
                     Error::TransactionError(format!("Table '{}' not found", table_name))
                 })?;
-                let values = if schema.columns.iter().any(|c| c.is_dropped()) {
+                let mut values = if schema.columns.iter().any(|c| c.is_dropped()) {
                     Self::pad_dropped(&schema, values)
                 } else {
                     values
@@ -1545,7 +1643,9 @@ impl QueryEngine {
                         table_name
                     )));
                 }
-                for (col, val) in schema.columns.iter().zip(values.iter()) {
+                for (col, val) in schema.columns.iter().zip(values.iter_mut()) {
+                    let taken = std::mem::replace(val, Value::Null);
+                    *val = Self::coerce_value_for_column(col, taken)?;
                     Self::validate_column_value(&table_name, col, val)?;
                 }
                 Ok(PhysicalPlan::Insert { schema, values })
@@ -1563,6 +1663,7 @@ impl QueryEngine {
                 let mut bound_assignments = Vec::with_capacity(assignments.len());
                 for (col_name, val) in assignments {
                     let idx = Self::resolve_column_index(&schema, &col_name)?;
+                    let val = Self::coerce_value_for_column(&schema.columns[idx], val)?;
                     Self::validate_column_value(&table_name, &schema.columns[idx], &val)?;
                     bound_assignments.push((idx, val));
                 }
@@ -2937,6 +3038,7 @@ impl QueryEngine {
         match (left, right) {
             (Expr::Column(col), Expr::Literal(val)) => {
                 let src = Self::resolve_join_column(&col, left_schema, right_schema)?;
+                let val = Self::coerce_join_literal(&src, left_schema, right_schema, val)?;
                 match src {
                     JoinProjSource::Left(idx) => Ok(JoinFilter::Left {
                         column_idx: idx,
@@ -2952,6 +3054,7 @@ impl QueryEngine {
             }
             (Expr::Literal(val), Expr::Column(col)) => {
                 let src = Self::resolve_join_column(&col, left_schema, right_schema)?;
+                let val = Self::coerce_join_literal(&src, left_schema, right_schema, val)?;
                 let inv_op = match op {
                     CompareOp::Eq => CompareOp::Eq,
                     CompareOp::Ne => CompareOp::Ne,
@@ -3045,6 +3148,7 @@ impl QueryEngine {
                         "BYTES" | "BLOB" => DataType::Bytes,
                         "TIMESTAMP" | "TIMESTAMPTZ" => DataType::Timestamp,
                         "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => DataType::Float,
+                        "UUID" => DataType::Uuid,
                         other => {
                             return Err(Error::TransactionError(format!(
                                 "Unknown column type in ALTER TABLE: {}",
@@ -3103,6 +3207,7 @@ impl QueryEngine {
                 "BYTES" | "BLOB" => DataType::Bytes,
                 "TIMESTAMP" | "TIMESTAMPTZ" => DataType::Timestamp,
                 "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => DataType::Float,
+                "UUID" => DataType::Uuid,
                 other => {
                     return Err(Error::TransactionError(format!(
                         "Unknown column type in ALTER TABLE: {}",
@@ -3315,6 +3420,7 @@ impl QueryEngine {
         match (left, right) {
             (Expr::Column(token), Expr::Literal(value)) => {
                 let (target, expected_type) = Self::bind_having_target(schema, group_cols, &token)?;
+                let value = Self::coerce_value_for_type(expected_type, &token, value)?;
                 Self::validate_value_type(&token, expected_type, &value)?;
                 Ok(BoundHavingPredicate::Comparison { target, op, value })
             }
@@ -3597,6 +3703,7 @@ impl QueryEngine {
                 }
                 let column_idx = Self::resolve_column_index(schema, &col_name)?;
                 let col_type = schema.columns[column_idx].data_type;
+                let value = Self::coerce_value_for_type(col_type, &col_name, value)?;
                 Self::validate_value_type(&col_name, col_type, &value)?;
                 Ok(BoundPredicate::Comparison {
                     column_idx,
@@ -3620,6 +3727,7 @@ impl QueryEngine {
                 | (DataType::Bool, Value::Bool(_))
                 | (DataType::Bytes, Value::Bytes(_))
                 | (DataType::Float, Value::Float(_))
+                | (DataType::Uuid, Value::Uuid(_))
         );
         if !valid {
             return Err(Error::TransactionError(format!(
@@ -3699,6 +3807,7 @@ impl QueryEngine {
                 "BYTES" | "BLOB" => DataType::Bytes,
                 "TIMESTAMP" | "TIMESTAMPTZ" => DataType::Timestamp,
                 "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => DataType::Float,
+                "UUID" => DataType::Uuid,
                 other => {
                     return Err(Error::TransactionError(format!(
                         "Unknown column type: {}",

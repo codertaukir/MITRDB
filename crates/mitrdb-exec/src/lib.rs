@@ -9,6 +9,7 @@ use mitrdb_storage::{
     OVERFLOW_DESCRIPTOR_LEN, OVERFLOW_DESCRIPTOR_V2_LEN, OverflowDescriptor, TUPLE_TAG_BOOL,
     TUPLE_TAG_BYTES, TUPLE_TAG_FLOAT, TUPLE_TAG_INT64, TUPLE_TAG_NULL, TUPLE_TAG_OVERFLOW_BLOB,
     TUPLE_TAG_OVERFLOW_BYTES, TUPLE_TAG_OVERFLOW_TEXT, TUPLE_TAG_OVERFLOW_TUPLE, TUPLE_TAG_TEXT,
+    TUPLE_TAG_UUID,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
@@ -383,6 +384,10 @@ impl Tuple {
                     buf.push(5);
                     buf.extend_from_slice(&f.0.to_bits().to_le_bytes());
                 }
+                Value::Uuid(b) => {
+                    buf.push(TUPLE_TAG_UUID);
+                    buf.extend_from_slice(b);
+                }
                 Value::BlobRef(head, total, crc) => {
                     buf.push(TUPLE_TAG_OVERFLOW_BLOB);
                     buf.extend_from_slice(&head.to_le_bytes());
@@ -463,6 +468,15 @@ impl Tuple {
                     pos += 8;
                     values.push(Value::Float(mitrdb_query::F64(f64::from_bits(bits))));
                 }
+                TUPLE_TAG_UUID => {
+                    if pos + 16 > buf.len() {
+                        return Err(Error::PageCorrupted("Truncated Uuid in tuple".to_string()));
+                    }
+                    let mut b = [0u8; 16];
+                    b.copy_from_slice(&buf[pos..pos + 16]);
+                    pos += 16;
+                    values.push(Value::Uuid(b));
+                }
                 TUPLE_TAG_OVERFLOW_BLOB => {
                     if pos + OVERFLOW_DESCRIPTOR_V2_LEN > buf.len() {
                         return Err(Error::PageCorrupted(
@@ -503,6 +517,7 @@ impl Tuple {
                 Value::Int64(_) | Value::Float(_) => 9,
                 Value::Text(s) => 3 + s.len(),
                 Value::Bytes(b) => 3 + b.len(),
+                Value::Uuid(_) => 17,
                 Value::BlobRef(_, _, _) => 21,
                 Value::Param(_) => 0,
             })
@@ -550,6 +565,10 @@ impl Tuple {
                 Value::Float(f) => {
                     buf.push(TUPLE_TAG_FLOAT);
                     buf.extend_from_slice(&f.0.to_bits().to_le_bytes());
+                }
+                Value::Uuid(b) => {
+                    buf.push(TUPLE_TAG_UUID);
+                    buf.extend_from_slice(b);
                 }
                 Value::BlobRef(head, total, crc) => {
                     buf.push(TUPLE_TAG_OVERFLOW_BLOB);
@@ -640,6 +659,15 @@ impl Tuple {
                     let bits = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
                     pos += 8;
                     values.push(Value::Float(mitrdb_query::F64(f64::from_bits(bits))));
+                }
+                TUPLE_TAG_UUID => {
+                    if pos + 16 > buf.len() {
+                        return Err(Error::PageCorrupted("Truncated Uuid in tuple".to_string()));
+                    }
+                    let mut b = [0u8; 16];
+                    b.copy_from_slice(&buf[pos..pos + 16]);
+                    pos += 16;
+                    values.push(Value::Uuid(b));
                 }
                 TUPLE_TAG_OVERFLOW_TEXT => {
                     if pos + OVERFLOW_DESCRIPTOR_LEN > buf.len() {
@@ -3077,6 +3105,11 @@ impl Executor {
             (Value::Bool(b), DataType::Int64) => Ok(Value::Int64(i64::from(*b))),
             (Value::Int64(n), DataType::Timestamp) => Ok(Value::Int64(*n)),
             (Value::Text(s), DataType::Bytes) => Ok(Value::Bytes(s.as_bytes().to_vec())),
+            (Value::Text(s), DataType::Uuid) => Value::uuid_from_str(s)
+                .map(Value::Uuid)
+                .ok_or_else(|| format!("{:?} is not a valid UUID", s)),
+            (Value::Uuid(b), DataType::Text) => Ok(Value::Text(Value::uuid_to_string(b))),
+            (Value::Uuid(b), DataType::Uuid) => Ok(Value::Uuid(*b)),
             (Value::Bytes(b), DataType::Text) => String::from_utf8(b.clone())
                 .map(Value::Text)
                 .map_err(|_| "bytes are not valid UTF-8".to_string()),
@@ -3103,6 +3136,7 @@ impl Executor {
             Value::Bytes(_) if col.data_type == DataType::Bytes => Ok(()),
             Value::BlobRef(_, _, _) if col.data_type == DataType::Bytes => Ok(()),
             Value::Float(f) if col.data_type == DataType::Float && !f.0.is_nan() => Ok(()),
+            Value::Uuid(_) if col.data_type == DataType::Uuid => Ok(()),
             _ => Err(Error::TransactionError(format!(
                 "Type mismatch for column '{}.{}': expected {:?}",
                 table_name, col.name, col.data_type

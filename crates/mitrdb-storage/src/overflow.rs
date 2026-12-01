@@ -22,6 +22,7 @@ pub const TUPLE_TAG_OVERFLOW_TEXT: u8 = 6;
 pub const TUPLE_TAG_OVERFLOW_BYTES: u8 = 7;
 pub const TUPLE_TAG_OVERFLOW_TUPLE: u8 = 8;
 pub const TUPLE_TAG_OVERFLOW_BLOB: u8 = 9;
+pub const TUPLE_TAG_UUID: u8 = 10;
 /// v2 descriptor: head_page_id u64 + total_len u64 + payload_crc32c u32.
 pub const OVERFLOW_DESCRIPTOR_V2_LEN: usize = 20;
 
@@ -373,6 +374,12 @@ pub fn collect_tuple_overflow_heads(buf: &[u8]) -> Vec<PageId> {
                     break;
                 }
                 pos += 8;
+            }
+            TUPLE_TAG_UUID => {
+                if pos + 16 > buf.len() {
+                    break;
+                }
+                pos += 16;
             }
             TUPLE_TAG_TEXT | TUPLE_TAG_BYTES => {
                 if pos + 2 > buf.len() {

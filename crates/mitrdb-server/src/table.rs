@@ -74,6 +74,7 @@ fn type_sql(t: DataType) -> &'static str {
         DataType::Bytes => "bytes",
         DataType::Timestamp => "timestamp",
         DataType::Float => "float",
+        DataType::Uuid => "uuid",
     }
 }
 
@@ -104,6 +105,7 @@ fn parse_columns(spec: &str) -> Result<Vec<ColumnDef>> {
             "BYTES" | "BLOB" => DataType::Bytes,
             "TIMESTAMP" | "TIMESTAMPTZ" => DataType::Timestamp,
             "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => DataType::Float,
+            "UUID" => DataType::Uuid,
             other => return Err(bad(format!("unknown column type: {other}"))),
         };
         let rest = tokens[2..].join(" ").to_uppercase();
@@ -514,6 +516,7 @@ fn check_value(table: &str, col: &ColumnDef, v: &Value) -> Result<()> {
         Value::Bytes(_) if col.data_type == DataType::Bytes => Ok(()),
         Value::BlobRef(_, _, _) if col.data_type == DataType::Bytes => Ok(()),
         Value::Float(f) if col.data_type == DataType::Float && !f.0.is_nan() => Ok(()),
+        Value::Uuid(_) if col.data_type == DataType::Uuid => Ok(()),
         _ => Err(bad(format!(
             "type mismatch for column '{}.{}': expected {:?}",
             table, col.name, col.data_type
@@ -1340,6 +1343,28 @@ impl<'a> Table<'a> {
     }
 }
 
+fn uuid_canonical(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 fn lit(v: &Value) -> Result<String> {
     match v {
         Value::Null => Ok("NULL".to_string()),
@@ -1350,6 +1375,7 @@ fn lit(v: &Value) -> Result<String> {
         Value::BlobRef(_, _, _) => Err(bad("blob_ref values cannot be used in a filter")),
         Value::Float(f) if !f.0.is_nan() => Ok(format!("{:?}", f.0)),
         Value::Float(_) => Err(bad("NaN cannot be used")),
+        Value::Uuid(b) => Ok(format!("'{}'", uuid_canonical(b))),
         Value::Param(_) => Err(bad("parameter placeholders are not allowed here")),
     }
 }

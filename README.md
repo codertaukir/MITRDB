@@ -37,6 +37,7 @@ It is a **single-node, Linux-only** embedded and networked SQL/ORM engine (`v0.1
 - Serializable isolation with range locking (gap and next-key locks that prevent phantoms)
 - Deadlock detection and lock upgrades
 - Background-safe vacuum that prunes old versions and tombstones without resurrecting deleted records
+- Native `UUID` type: canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` text form, binary 16-byte storage, byte-ordered index, `TEXT <-> UUID` coercion, bad format strictly rejected
 
 **Operations**
 - Online backup with a manifest and per-file checksums, validated on restore
@@ -90,16 +91,18 @@ and serializable range locking.
 ### Run the benchmark
 ```bash
 cargo run --release -p mitrdb-server --example perf_bench -- \
-    /tmp/bench.db /tmp/bench.wal 10000 10 batch 1 4096
+    /tmp/bench.db /tmp/bench.wal 100000 10 batch 1 4096
 ```
 
 Arguments: database path, WAL path, rows to insert, measured scans, transaction mode,
 warm-up scans, buffer pool frames.
 
+> Disk matters: `/tmp` (tmpfs, RAM) gives ~80k rows/s, `$HOME` disk (`/dev/sda3`) gives ~52k rows/s on same code. Compare only on same disk.
+
 To see where insert time goes, enable the per-phase profiler:
 ```bash
 MITRDB_PROFILE_INSERT=1 cargo run --release -p mitrdb-server --example perf_bench -- \
-    /tmp/bench.db /tmp/bench.wal 10000 10 batch 1 4096
+    /tmp/bench.db /tmp/bench.wal 100000 10 batch 1 4096
 ```
 Leave it off when measuring throughput, because profiling adds overhead.
 
@@ -235,7 +238,7 @@ See [docs/ORM.md](docs/ORM.md), [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and
 Know these before you use MITRDB.
 
 **Data**
-- Engine types: `INT`, `TEXT`, `BOOL`, `BYTES`, `TIMESTAMP`, `FLOAT` (see [docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
+- Engine types: `INT`, `TEXT`, `BOOL`, `BYTES`, `TIMESTAMP`, `FLOAT`, `UUID` (see [docs/LIMITATIONS.md](docs/LIMITATIONS.md)).
 - Individual `TEXT` / `BYTES` values: fields <= 2,048 bytes stay inline on B+Tree leaf pages; SQL literal / inline row payloads up to **256 KiB + 1 byte** via WAL-logged, CRC32C-verified 4 KB overflow page chains; larger payloads use the streaming BLOB API (default max 128 MiB, configurable) — see [Big files](#big-files). Oversize / over-max payloads return a clean `OUT_OF_SPACE` error with nothing half-written. `FileStore` (`files.rs`) is for files outside the DB, WAL and transactions.
 - A `UNIQUE` column allows many `NULL` values; real duplicate values are rejected. All `NULL` rows share one index entry, so concurrent writes of `NULL` into the same unique column run one after another (from code reading, not measured).
 
@@ -280,6 +283,9 @@ All numbers are measured on Linux (4 cores) using release builds. Real-disk numb
 |---|---|---|
 | Insert, one explicit transaction, row by row (`./scripts/bench.sh`, 10k rows) | tmpfs | ~42,000 - 57,000 rows/s (full-scan p50 26 - 31 ms) |
 | Same (`perf_bench batch`) | real disk | about 36,000 - 40,000 rows/s |
+| Insert, `perf_bench batch`, 100k rows | tmpfs (`/tmp`) | ~78,000 - 81,000 rows/s, median 80,045, full-scan p50 ~196ms |
+| Insert, `perf_bench batch`, 100k rows | disk (`$HOME`, `/dev/sda3`) | ~51,000 - 55,000 rows/s, median ~52,000, full-scan p50 ~231ms |
+| Vacuum, 100k rows + 50k deletes, per-row SQL | disk | VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum, re-insert 2.1k rows/s with and without vacuum |
 | Autocommit, 1000 rows per `INSERT ... VALUES`, 1M rows | real disk | about 16,000 - 28,000 rows/s (3 runs) |
 | Autocommit, 1 row per statement, 1 thread | real disk | about 77 rows/s (fsync-bound) |
 | Autocommit, 1 row per statement, 8 threads (adaptive group commit) | real disk | about 300 rows/s |
@@ -306,6 +312,8 @@ Every item was run a small number of times on one machine; counts and exact scop
 - Concurrent DDL + DML sessions (`concurrent_ddl_dml.rs`), 16-worker Axum pooled SQL sessions (`axum_concurrency_stress.rs`), 24-worker Axum ORM sessions (`axum_orm_concurrency_stress.rs`), and continuous I/U/D + vacuum + checkpoint soak (`scripts/soak_test.sh`)
 
 **Earlier process-crash checks (one run each):** disk full on an 8 MB tmpfs fails inserts with a clean `No space left on device` error, and after restart every acknowledged row is present (`lost=0`, `phantom=0`, `duplicates=0`); 1M rows insert, scan, point lookups and index creation give correct results; a 1M-row database backed up in 2.8 s under 4 inserting threads and restored with no missing, corrupt or duplicate rows.
+
+**UUID (13 tests, all PASS):** `s1_uuid_codec` 2 tests (roundtrip, truncated fails), `s1_uuid_core` 3 tests (parse roundtrip, key order, reject bad), `s1_uuid_sql` 8 tests (insert/select, where lookup, index/order, join, update coerce, alter add, invalid rejects, text col stays text).
 
 **Not tested:** other filesystems/hardware, VM hardware power cut (`virsh destroy`) mid-checkpoint or during online backup, runs longer than ~100 min.
 
@@ -342,3 +350,9 @@ Soak: PASS 56 rounds 300s, peak RSS 45MB, growth 0MB - data safe, no leak.
 Clippy: workspace clean, duplicate-PK InsertMany test PASS.
 MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-request sessions, M3 unique TEXT many NULL, M7 InsertMany, M8 crash recovery. Baki: S8 UPSERT D1 in-progress, S3 partial unique nahi, S4 composite secondary confirm karna hai, S5 FK app-enforced, M10 70+ tables boot cost check baki.
 
+
+
+## 2026-12-01 - Perf + UUID + Vacuum
+Perf: `perf_bench` 100k rows, `InsertMany` batch - 80k rows/s on `/tmp` (tmpfs), 52k rows/s on `$HOME` disk, same code, diff is disk not code. CPU 800MHz throttled during run, scan 196ms tmpfs vs 231ms disk.
+Vacuum: 100k insert + 50k delete + vacuum - vacuum helps scan (53ms vs 230ms) but not insert. Re-insert after delete is 2.1k rows/s with vacuum and without vacuum, bottleneck is delete + re-insert path, not vacuum.
+UUID: `UUID` type done, 13 tests PASS, no perf regression on `INT` path (stash test: 51k with UUID, 51k without UUID).

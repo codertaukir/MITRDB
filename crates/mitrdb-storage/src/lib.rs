@@ -37,7 +37,7 @@ pub use overflow::{
     OVERFLOW_CHUNK_CAPACITY, OVERFLOW_DESCRIPTOR_LEN, OVERFLOW_DESCRIPTOR_V2_LEN,
     OverflowDescriptor, OverflowDescriptorV2, TUPLE_TAG_BOOL, TUPLE_TAG_BYTES, TUPLE_TAG_FLOAT,
     TUPLE_TAG_INT64, TUPLE_TAG_NULL, TUPLE_TAG_OVERFLOW_BLOB, TUPLE_TAG_OVERFLOW_BYTES,
-    TUPLE_TAG_OVERFLOW_TEXT, TUPLE_TAG_OVERFLOW_TUPLE, TUPLE_TAG_TEXT,
+    TUPLE_TAG_OVERFLOW_TEXT, TUPLE_TAG_OVERFLOW_TUPLE, TUPLE_TAG_TEXT, TUPLE_TAG_UUID,
     collect_overflow_chain_pages, collect_tuple_overflow_heads, read_overflow_chain,
     stage_free_overflow_chain, write_overflow_chain,
 };
