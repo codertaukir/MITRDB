@@ -37,7 +37,14 @@ db.sync::<User>()?;                                 // create or update the tabl
 
 ## UPSERT
 
-ORM me `upsert` nahi hai. Table API ya SQL use karo:
+ORM me `upsert` hai:
+
+```rust
+db.upsert(&user, &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
+db.upsert_do_nothing(&user, &["id"])?;
+```
+
+Table API ya SQL bhi chalta hai:
 
 ```rust
 db.table("users").upsert(&[("id", val(1))], &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;

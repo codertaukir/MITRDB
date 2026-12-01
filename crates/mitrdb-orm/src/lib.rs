@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 pub use mitrdb_orm_derive::Model;
 
-pub use mitrdb_server::{Error, Result, Server, SessionId, Value};
+pub use mitrdb_server::{Error, Result, Server, SessionId, UpsertSet, Value};
 use mitrdb_server::{Query, Table};
 
 /// Session-scoped ORM handle returned by `server.session_orm(session_id)`.
@@ -579,12 +579,38 @@ impl<'a, M: Model> ModelQuery<'a, M> {
 }
 
 /// Extension methods on `Server`.
+fn upsert_updates_with_timestamp<'a, M: Model>(
+    updates: &'a [(&'a str, UpsertSet)],
+) -> Vec<(&'a str, UpsertSet)> {
+    let mut out: Vec<(&str, UpsertSet)> = Vec::with_capacity(updates.len() + 1);
+    for (name, set) in updates {
+        let cloned = match set {
+            UpsertSet::Excluded(col) => UpsertSet::Excluded(col.clone()),
+            UpsertSet::Literal(v) => UpsertSet::Literal(v.clone()),
+        };
+        out.push((*name, cloned));
+    }
+    if let Some(ts) = M::UPDATED_AT
+        && !out.iter().any(|(n, _)| *n == ts)
+    {
+        out.push((ts, UpsertSet::Literal(Value::Int64(Timestamp::now().0))));
+    }
+    out
+}
+
 pub trait Orm {
     /// Create the table or bring it in line with the struct (data is kept).
     fn sync<M: Model>(&self) -> Result<Vec<String>>;
     fn insert<M: Model>(&self, m: &M) -> Result<usize>;
     /// Insert and return the generated id (needs a `#[col(auto)]` column).
     fn insert_get_id<M: Model>(&self, m: &M) -> Result<i64>;
+    fn upsert<M: Model>(
+        &self,
+        m: &M,
+        conflict_cols: &[&str],
+        updates: &[(&str, UpsertSet)],
+    ) -> Result<usize>;
+    fn upsert_do_nothing<M: Model>(&self, m: &M, conflict_cols: &[&str]) -> Result<usize>;
     fn find<M: Model>(&self, cond: Cond<M>) -> ModelQuery<'_, M>;
     fn all<M: Model>(&self) -> ModelQuery<'_, M>;
 }
@@ -653,6 +679,20 @@ impl Orm for Server {
             .filter(|(n, _)| *n != pk)
             .collect();
         self.table(M::TABLE).insert_auto(pk, &row).map(|(id, _)| id)
+    }
+    fn upsert<M: Model>(
+        &self,
+        m: &M,
+        conflict_cols: &[&str],
+        updates: &[(&str, UpsertSet)],
+    ) -> Result<usize> {
+        let row = with_defaults::<M>(stamped(m));
+        let bound = upsert_updates_with_timestamp::<M>(updates);
+        self.table(M::TABLE).upsert(&row, conflict_cols, &bound)
+    }
+    fn upsert_do_nothing<M: Model>(&self, m: &M, conflict_cols: &[&str]) -> Result<usize> {
+        let row = with_defaults::<M>(stamped(m));
+        self.table(M::TABLE).upsert_do_nothing(&row, conflict_cols)
     }
     fn find<M: Model>(&self, cond: Cond<M>) -> ModelQuery<'_, M> {
         self.all::<M>().filter(cond)
@@ -1076,6 +1116,20 @@ impl Orm for SessionOrm<'_> {
             .filter(|(n, _)| *n != pk)
             .collect();
         self.table(M::TABLE).insert_auto(pk, &row).map(|(id, _)| id)
+    }
+    fn upsert<M: Model>(
+        &self,
+        m: &M,
+        conflict_cols: &[&str],
+        updates: &[(&str, UpsertSet)],
+    ) -> Result<usize> {
+        let row = with_defaults::<M>(stamped(m));
+        let bound = upsert_updates_with_timestamp::<M>(updates);
+        self.table(M::TABLE).upsert(&row, conflict_cols, &bound)
+    }
+    fn upsert_do_nothing<M: Model>(&self, m: &M, conflict_cols: &[&str]) -> Result<usize> {
+        let row = with_defaults::<M>(stamped(m));
+        self.table(M::TABLE).upsert_do_nothing(&row, conflict_cols)
     }
     fn find<M: Model>(&self, cond: Cond<M>) -> ModelQuery<'_, M> {
         self.all::<M>().filter(cond)
