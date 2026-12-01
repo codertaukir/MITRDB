@@ -92,6 +92,16 @@ impl<'a> DdlTableLockGuard<'a> {
             }
         }
     }
+
+    fn commit_or_abort_async(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
+        match txn_mgr.commit_async(tid) {
+            Ok(ts) => Ok(ts),
+            Err(e) => {
+                let _ = txn_mgr.abort(tid);
+                Err(e)
+            }
+        }
+    }
 }
 
 impl<'a> Drop for DdlTableLockGuard<'a> {
@@ -2871,6 +2881,16 @@ impl Executor {
     /// abort() refuses non-Active txns (poisoned / already committed); that Err is ignored on purpose.
     fn commit_or_abort(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
         match txn_mgr.commit(tid) {
+            Ok(ts) => Ok(ts),
+            Err(e) => {
+                let _ = txn_mgr.abort(tid);
+                Err(e)
+            }
+        }
+    }
+
+    fn commit_or_abort_async(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
+        match txn_mgr.commit_async(tid) {
             Ok(ts) => Ok(ts),
             Err(e) => {
                 let _ = txn_mgr.abort(tid);
