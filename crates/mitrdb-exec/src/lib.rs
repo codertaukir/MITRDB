@@ -3364,13 +3364,15 @@ impl Executor {
             }
             let pk_bytes = &all_pks[inserted];
             let row_bytes = Tuple::serialize_txn(values, txn_mgr, txn_id)?;
-            if txn_mgr.get(txn_id, &tree, pk_bytes)?.is_some() {
+            if txn_mgr
+                .put_pre_locked(txn_id, &tree, pk_bytes, &row_bytes)?
+                .is_some()
+            {
                 return Err(Error::WriteConflict(format!(
                     "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
                     schema.name
                 )));
             }
-            txn_mgr.put_pre_locked(txn_id, &tree, pk_bytes, &row_bytes)?;
         }
         Ok(ExecutionResult::Affected(rows.len()))
     }

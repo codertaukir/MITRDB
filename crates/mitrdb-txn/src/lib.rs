@@ -2423,7 +2423,9 @@ impl TxnManager {
         value: &[u8],
     ) -> Result<()> {
         let started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
-        let result = self.write_key_internal(txn_id, tree, key, Some(value), false);
+        let result = self
+            .write_key_internal(txn_id, tree, key, Some(value), false)
+            .map(|_| ());
         if let Some(started) = started {
             mitrdb_observe::record_profile_duration(
                 mitrdb_observe::ProfilePhase::TxnPut,
@@ -2439,7 +2441,7 @@ impl TxnManager {
         tree: &Arc<BPlusTree>,
         key: &[u8],
         value: &[u8],
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<u8>>> {
         let started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
         let result = self.write_key_internal(txn_id, tree, key, Some(value), true);
         if let Some(started) = started {
@@ -2603,7 +2605,7 @@ impl TxnManager {
         key: &[u8],
         new_value: Option<&[u8]>,
         skip_lock: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<u8>>> {
         let profiling = mitrdb_observe::profiling_enabled();
         let skey = Self::scoped_key(tree, key);
 
@@ -2623,7 +2625,7 @@ impl TxnManager {
             d
         };
 
-        let res = (|| -> Result<()> {
+        let res = (|| -> Result<Option<Vec<u8>>> {
             // PHASE 1-3: Keep this key's 1/64th MVCC shard locked across B+Tree mutation
             // so readers never observe an in-flight chain missing its xmin=0 disk baseline.
             let mvcc_lock_started = profiling.then(std::time::Instant::now);
@@ -2760,6 +2762,7 @@ impl TxnManager {
                 );
             }
 
+            let old_for_caller = old_btree_val.clone();
             {
                 let mut txns = self.txn_shard(txn_id).lock();
                 let ctx = txns.get_mut(&txn_id).unwrap();
@@ -2771,7 +2774,7 @@ impl TxnManager {
                 });
             }
 
-            Ok(())
+            Ok(old_for_caller)
         })();
 
         if res.is_err() && !skip_lock {
