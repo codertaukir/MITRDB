@@ -1957,6 +1957,7 @@ impl TxnManager {
             let mut fallback_time_total = std::time::Duration::ZERO;
             let mut fallback_keys = 0usize;
 
+            let mut skey_buf: Vec<u8> = Vec::with_capacity(64);
             for key_batch in ordered_keys.chunks(MVCC_SCAN_BATCH_SIZE) {
                 #[allow(clippy::type_complexity)]
                 let mut resolved: Vec<(&Vec<u8>, Option<Vec<u8>>, bool)> =
@@ -1969,8 +1970,11 @@ impl TxnManager {
                     let chain_epoch_changed =
                         self.chain_epoch.load(Ordering::SeqCst) != chain_epoch0;
                     for key in key_batch {
-                        let skey = Self::scoped_key(tree, (*key).as_slice());
-                        if let Some(chain) = shards[lock_shard_idx(&skey)].get(&skey)
+                        skey_buf.clear();
+                        skey_buf.extend_from_slice(&prefix);
+                        skey_buf.extend_from_slice((*key).as_slice());
+                        if let Some(chain) =
+                            shards[lock_shard_idx(&skey_buf)].get(skey_buf.as_slice())
                             && !chain.is_empty()
                         {
                             let visible = chain
