@@ -121,7 +121,6 @@ impl DiskManager {
         }
         let crc = crate::crc32c::checksum(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
-
         let tmp_path = freelist_path.with_extension("tmp");
         {
             let mut file = OpenOptions::new()
@@ -131,9 +130,15 @@ impl DiskManager {
                 .truncate(true)
                 .open(&tmp_path)?;
             file.write_all(&buf)?;
-            file.sync_all()?;
         }
         std::fs::rename(&tmp_path, freelist_path)?;
+        Ok(())
+    }
+
+    fn save_freelist_static_durable(freelist_path: &Path, free_pages: &[PageId]) -> Result<()> {
+        Self::save_freelist_static(freelist_path, free_pages)?;
+        let file = OpenOptions::new().read(true).open(freelist_path)?;
+        file.sync_all()?;
         sync_parent_dir(freelist_path)?;
         Ok(())
     }
@@ -728,8 +733,12 @@ impl DiskManager {
     }
 
     pub fn sync(&self) -> Result<()> {
-        let file = self.file.lock().unwrap();
-        file.sync_all()?;
+        {
+            let file = self.file.lock().unwrap();
+            file.sync_all()?;
+        }
+        let free_pages = self.free_pages.read().unwrap().clone();
+        Self::save_freelist_static_durable(&Self::freelist_path(&self.path), &free_pages)?;
         Ok(())
     }
 

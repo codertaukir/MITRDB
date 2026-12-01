@@ -124,13 +124,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!("\n[Stage 5] Re-inserting {delete_rows} rows after VACUUM...");
+    let prof_before_stage5 = mitrdb_observe::profile_snapshot();
     let t_reinsert_start = Instant::now();
     server.execute_sql("BEGIN;")?;
-    for id in (total_rows + 1)..=(total_rows + delete_rows) {
-        server.execute_sql(&format!(
-            "INSERT INTO bench_vac VALUES ({id}, {});",
-            id * 10
-        ))?;
+    let mut t_batch_start = Instant::now();
+    let mut batch_start = total_rows + 1;
+    while batch_start <= total_rows + delete_rows {
+        let batch_end = (batch_start + 999).min(total_rows + delete_rows);
+        let mut sql = String::from("INSERT INTO bench_vac VALUES ");
+        for (i, id) in (batch_start..=batch_end).enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&format!("({}, {})", id, id * 10));
+        }
+        sql.push(';');
+        server.execute_sql(&sql)?;
+        if (batch_end - total_rows) % 10000 == 0 {
+            println!(
+                "    -> Re-inserted {} / {} in {:.3}s",
+                batch_end - total_rows,
+                delete_rows,
+                t_batch_start.elapsed().as_secs_f64()
+            );
+            t_batch_start = Instant::now();
+        }
+        batch_start = batch_end + 1;
     }
     server.execute_sql("COMMIT;")?;
     let t_reinsert_elapsed = t_reinsert_start.elapsed();
@@ -139,6 +158,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_reinsert_elapsed.as_secs_f64(),
         delete_rows as f64 / t_reinsert_elapsed.as_secs_f64()
     );
+    let prof_after = mitrdb_observe::profile_snapshot();
+    let prof = prof_after.delta_since(prof_before_stage5);
+    println!("  -> STAGE 5 ONLY PROFILE (re-insert only):");
+    let names = [
+        "ParsePlan",
+        "PlanExec",
+        "InsertExec",
+        "TxnPut",
+        "TxnCommit",
+        "WalAppend",
+        "WalFlush",
+        "LockAcquire",
+        "MvccWait",
+        "TxnWait",
+        "BtreeMut",
+        "VerChain",
+        "BtreeTrav",
+        "BtreePageWrite",
+        "LeafSplit",
+        "InternalSplit",
+        "BufFetch",
+        "BufDiskRead",
+        "SplitMid",
+        "SplitAlloc",
+        "SplitRedist",
+        "SplitParent",
+        "LockMutex",
+        "LockScan",
+        "LockBook",
+        "LockCond",
+        "BufNewPage",
+        "BufVictim",
+        "BufDiskAlloc",
+        "BufUnpin",
+    ];
+    println!("  -> PROFILE (phase: count total_ms avg_us):");
+    for (i, d) in prof.phases.iter().enumerate() {
+        if d.count > 0 {
+            println!(
+                "     {:<15} count={} total={:.1}ms avg={:.1}us max={:.1}us",
+                names[i],
+                d.count,
+                d.total_ns as f64 / 1_000_000.0,
+                d.total_ns as f64 / d.count as f64 / 1000.0,
+                d.max_ns as f64 / 1000.0
+            );
+        }
+    }
     let count_after_reinsert = count_rows(&server)?;
     println!("  -> Rows after re-insert: {count_after_reinsert} (expected {total_rows})");
     println!("\n================== BENCHMARK SUMMARY ==================");
