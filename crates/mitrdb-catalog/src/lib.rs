@@ -1328,6 +1328,32 @@ impl Catalog {
     }
 
     pub fn sync_roots(&self) -> Result<()> {
+        // Fast path: most batches have no root change, avoid exclusive lock.
+        {
+            let state = self.state.read().unwrap();
+            let mut need = false;
+            for (&tid, tree) in &state.table_trees {
+                if let Some(schema) = state.schemas.get(&tid)
+                    && schema.root_page_id != tree.root_page_id()
+                {
+                    need = true;
+                    break;
+                }
+            }
+            if !need {
+                for (&iid, tree) in &state.index_trees {
+                    if let Some(meta) = state.indexes.get(&iid)
+                        && meta.root_page_id != tree.root_page_id()
+                    {
+                        need = true;
+                        break;
+                    }
+                }
+            }
+            if !need {
+                return Ok(());
+            }
+        }
         let mut state = self.state.write().unwrap();
         let mut updated_tables = Vec::new();
         for (&tid, tree) in &state.table_trees {
