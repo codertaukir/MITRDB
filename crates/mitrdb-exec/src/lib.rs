@@ -4429,10 +4429,16 @@ impl Executor {
             }
         };
 
-        let rows = selected_tuples
-            .into_iter()
-            .map(|tuple| projection.iter().map(|&i| tuple[i].clone()).collect())
-            .collect();
+        let is_identity = projection.len() == schema.columns.len()
+            && projection.iter().enumerate().all(|(i, &p)| p == i);
+        let rows = if is_identity {
+            selected_tuples
+        } else {
+            selected_tuples
+                .into_iter()
+                .map(|tuple| projection.iter().map(|&i| tuple[i].clone()).collect())
+                .collect()
+        };
         Ok(ExecutionResult::Rows { columns, rows })
     }
 
