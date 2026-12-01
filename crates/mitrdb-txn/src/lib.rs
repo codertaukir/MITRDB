@@ -2071,30 +2071,27 @@ impl TxnManager {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let (isolation, read_ts) = self.ensure_active_txn_info(txn_id)?;
         let prefix = Self::tree_scope_prefix(tree);
-
         let chain_epoch0 = self.chain_epoch.load(Ordering::SeqCst);
-        let mut candidate_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let mut raw_values: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for (key, value) in tree.range_scan_bounds(&KeyRange::full())? {
-            candidate_keys.insert(key.clone());
-            raw_values.insert(key, value);
-        }
-
+        let tree_entries = tree.range_scan_bounds(&KeyRange::full())?;
+        let mut mvcc_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
         {
             let mut inspected = 0usize;
             for s in self.mvcc_shards.iter() {
                 inspected +=
                     s.lock()
-                        .extend_keys_in_range(prefix, &KeyRange::full(), &mut candidate_keys);
+                        .extend_keys_in_range(prefix, &KeyRange::full(), &mut mvcc_keys);
             }
             GLOBAL_METRICS.record_mvcc_entries_inspected(inspected as u64);
         }
-
+        let mut candidate_keys: Vec<Vec<u8>> =
+            Vec::with_capacity(tree_entries.len() + mvcc_keys.len());
+        candidate_keys.extend(tree_entries.iter().map(|(k, _)| k.clone()));
+        candidate_keys.extend(mvcc_keys);
+        candidate_keys.sort();
+        candidate_keys.dedup();
         let mut visible_entries = Vec::new();
-        let ordered_keys: Vec<&Vec<u8>> = candidate_keys.iter().collect();
-
         const MVCC_SCAN_BATCH_SIZE: usize = 128;
-        for key_batch in ordered_keys.chunks(MVCC_SCAN_BATCH_SIZE) {
+        for key_batch in candidate_keys.chunks(MVCC_SCAN_BATCH_SIZE) {
             let mut resolved: Vec<(Vec<u8>, Option<Vec<u8>>, bool)> =
                 Vec::with_capacity(key_batch.len());
             {
@@ -2113,25 +2110,21 @@ impl TxnManager {
                                 self.is_version_visible(txn_id, isolation, read_ts, ver, &txns)
                             })
                             .and_then(|ver| ver.value.clone());
-                        resolved.push(((**key).clone(), visible, true));
+                        resolved.push((key.clone(), visible, true));
+                    } else if chain_epoch_changed {
+                        let fresh = tree.get(key.as_slice())?;
+                        resolved.push((key.clone(), fresh, true));
                     } else {
-                        if chain_epoch_changed {
-                            let fresh = tree.get((**key).as_slice())?;
-                            resolved.push(((**key).clone(), fresh, true));
-                        } else {
-                            resolved.push(((**key).clone(), None, false));
-                        }
+                        let raw = tree_entries
+                            .binary_search_by(|(k, _)| k.as_slice().cmp(key.as_slice()))
+                            .ok()
+                            .map(|idx| tree_entries[idx].1.clone());
+                        resolved.push((key.clone(), raw, true));
                     }
                 }
             }
-
-            for (key, mvcc_value, had_mvcc_chain) in resolved {
-                let value = if had_mvcc_chain {
-                    mvcc_value
-                } else {
-                    raw_values.remove(&key)
-                };
-                if let Some(value) = value {
+            for (key, mvcc_value, _) in resolved {
+                if let Some(value) = mvcc_value {
                     visible_entries.push((key, value));
                 }
             }
