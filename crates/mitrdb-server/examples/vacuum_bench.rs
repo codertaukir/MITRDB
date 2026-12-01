@@ -2,7 +2,14 @@ use std::env;
 use std::path::Path;
 use std::time::Instant;
 
-use mitrdb_server::Server;
+use mitrdb_server::{ExecutionResult, Server};
+
+fn count_rows(server: &Server) -> Result<usize, Box<dyn std::error::Error>> {
+    match server.execute_sql("SELECT * FROM bench_vac;")? {
+        ExecutionResult::Rows { rows, .. } => Ok(rows.len()),
+        _ => Ok(0),
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -38,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     server.execute_sql("COMMIT;")?;
     let t_insert_elapsed = t_insert_start.elapsed();
+    let count_after_insert = count_rows(&server)?;
+    println!("  -> Rows after insert: {count_after_insert} (expected {total_rows})");
     println!(
         "  -> Completed in {:.3}s ({:.2} rows/sec)",
         t_insert_elapsed.as_secs_f64(),
@@ -57,9 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n[Stage 2] Deleting {delete_rows} rows (generating dead tombstones)...");
     let t_del_start = Instant::now();
     server.execute_sql("BEGIN;")?;
-    for id in 1..=delete_rows {
-        server.execute_sql(&format!("DELETE FROM bench_vac WHERE id = {id};"))?;
-    }
+    server.execute_sql(&format!("DELETE FROM bench_vac WHERE id <= {delete_rows};"))?;
     server.execute_sql("COMMIT;")?;
     let t_del_elapsed = t_del_start.elapsed();
     println!(
@@ -101,6 +108,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  -> Active MVCC versions remaining: {}",
         server.txn_manager().mvcc_version_count()
     );
+    let count_after_vacuum = count_rows(&server)?;
+    println!(
+        "  -> Rows after VACUUM: {count_after_vacuum} (expected {})",
+        total_rows - delete_rows
+    );
 
     // 4. Post-Vacuum Scan Phase
     let t_post_scan = Instant::now();
@@ -111,6 +123,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         post_scan_elapsed.as_secs_f64() * 1000.0
     );
 
+    println!("\n[Stage 5] Re-inserting {delete_rows} rows after VACUUM...");
+    let t_reinsert_start = Instant::now();
+    server.execute_sql("BEGIN;")?;
+    for id in (total_rows + 1)..=(total_rows + delete_rows) {
+        server.execute_sql(&format!(
+            "INSERT INTO bench_vac VALUES ({id}, {});",
+            id * 10
+        ))?;
+    }
+    server.execute_sql("COMMIT;")?;
+    let t_reinsert_elapsed = t_reinsert_start.elapsed();
+    println!(
+        "  -> Re-inserted in {:.3}s ({:.2} rows/sec)",
+        t_reinsert_elapsed.as_secs_f64(),
+        delete_rows as f64 / t_reinsert_elapsed.as_secs_f64()
+    );
+    let count_after_reinsert = count_rows(&server)?;
+    println!("  -> Rows after re-insert: {count_after_reinsert} (expected {total_rows})");
     println!("\n================== BENCHMARK SUMMARY ==================");
     println!(
         "  Baseline Scan (Clean):       {:.3}ms",
