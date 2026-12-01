@@ -2025,6 +2025,7 @@ impl WalManager {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn perform_sync_io(&self, batch: &FlushBatch) -> Result<()> {
         let mut active_slot = self.active_segment_file.lock();
         for seg in &batch.segments {

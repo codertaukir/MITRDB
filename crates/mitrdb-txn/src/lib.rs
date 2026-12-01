@@ -2478,46 +2478,45 @@ impl TxnManager {
         for (key, _) in kvs {
             let skey = Self::scoped_key(tree, key);
             let versions = self.mvcc_shard(&skey).lock();
-            if let Some(chain) = versions.get(&skey) {
-                if let Some(latest) = chain.last() {
-                    if latest.xmin != txn_id {
-                        let xmin = latest.xmin;
-                        let writer = self.txn_shard(xmin).lock().get(&xmin).map(|c| {
-                            (
-                                c.state.clone(),
-                                c.in_rollback,
-                                match c.state {
-                                    TxnState::Committed { commit_ts } => Some(commit_ts),
-                                    _ => None,
-                                },
-                            )
-                        });
-                        if let Some((wstate, in_rb, cts)) = writer {
-                            match wstate {
-                                TxnState::Active | TxnState::Committing => {
-                                    return Err(Error::WriteConflict(format!(
-                                        "Key modified by active/committing transaction {}",
-                                        xmin
-                                    )));
-                                }
-                                TxnState::Aborted if in_rb => {
-                                    return Err(Error::WriteConflict(format!(
-                                        "Key modified by rolling-back transaction {}",
-                                        xmin
-                                    )));
-                                }
-                                TxnState::Committed { .. }
-                                    if isolation != IsolationLevel::ReadCommitted
-                                        && cts.map(|ts| ts > read_ts).unwrap_or(false) =>
-                                {
-                                    return Err(Error::WriteConflict(format!(
-                                        "First-committer-wins conflict with transaction {}",
-                                        xmin
-                                    )));
-                                }
-                                _ => {}
-                            }
+            if let Some(chain) = versions.get(&skey)
+                && let Some(latest) = chain.last()
+                && latest.xmin != txn_id
+            {
+                let xmin = latest.xmin;
+                let writer = self.txn_shard(xmin).lock().get(&xmin).map(|c| {
+                    (
+                        c.state,
+                        c.in_rollback,
+                        match c.state {
+                            TxnState::Committed { commit_ts } => Some(commit_ts),
+                            _ => None,
+                        },
+                    )
+                });
+                if let Some((wstate, in_rb, cts)) = writer {
+                    match wstate {
+                        TxnState::Active | TxnState::Committing => {
+                            return Err(Error::WriteConflict(format!(
+                                "Key modified by active/committing transaction {}",
+                                xmin
+                            )));
                         }
+                        TxnState::Aborted if in_rb => {
+                            return Err(Error::WriteConflict(format!(
+                                "Key modified by rolling-back transaction {}",
+                                xmin
+                            )));
+                        }
+                        TxnState::Committed { .. }
+                            if isolation != IsolationLevel::ReadCommitted
+                                && cts.map(|ts| ts > read_ts).unwrap_or(false) =>
+                        {
+                            return Err(Error::WriteConflict(format!(
+                                "First-committer-wins conflict with transaction {}",
+                                xmin
+                            )));
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -33,6 +33,12 @@ impl ForceAsyncCommit {
         ForceAsyncCommit(FORCE_ASYNC_COMMIT.with(|c| c.replace(true)))
     }
 }
+
+impl Default for ForceAsyncCommit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Drop for ForceAsyncCommit {
     fn drop(&mut self) {
         FORCE_ASYNC_COMMIT.with(|c| c.set(self.0));

@@ -2194,7 +2194,7 @@ impl BPlusTree {
             return Ok(0);
         }
         let _op_guard = self.bpm.acquire_op_shared();
-        let mut root_guard = self.root_page_id.write();
+        let root_guard = self.root_page_id.write();
         self.hint_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         THREAD_LEAF_HINTS.with(|hints| {
@@ -2203,7 +2203,7 @@ impl BPlusTree {
         let mut inserted = 0usize;
         while inserted < sorted_kvs.len() {
             let target_key = sorted_kvs[inserted].0;
-            let mut leaf = self.find_leaf_page(*root_guard, target_key)?;
+            let leaf = self.find_leaf_page(*root_guard, target_key)?;
             let next_first: Option<Vec<u8>> = if leaf.next_leaf_page_id == INVALID_PAGE_ID {
                 None
             } else {
@@ -2223,10 +2223,10 @@ impl BPlusTree {
                 break;
             }
             let mut has_dup = false;
-            for i in inserted..end {
+            for &(k, _) in sorted_kvs.iter().take(end).skip(inserted) {
                 if leaf
                     .keys
-                    .binary_search_by(|k| k.as_slice().cmp(sorted_kvs[i].0))
+                    .binary_search_by(|kk| kk.as_slice().cmp(k))
                     .is_ok()
                 {
                     has_dup = true;
@@ -2244,8 +2244,7 @@ impl BPlusTree {
                 end = inserted + room;
             }
             let mut cand = leaf.clone();
-            for i in inserted..end {
-                let (k, v) = sorted_kvs[i];
+            for &(k, v) in sorted_kvs.iter().take(end).skip(inserted) {
                 match cand.keys.binary_search_by(|kk| kk.as_slice().cmp(k)) {
                     Ok(_) => {
                         has_dup = true;
