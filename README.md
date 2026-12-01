@@ -285,7 +285,7 @@ All numbers are measured on Linux (4 cores) using release builds. Real-disk numb
 | Same (`perf_bench batch`) | real disk | about 36,000 - 40,000 rows/s |
 | Insert, `perf_bench batch`, 100k rows | tmpfs (`/tmp`) | ~78,000 - 81,000 rows/s, median 80,045, full-scan p50 ~196ms |
 | Insert, `perf_bench batch`, 100k rows | disk (`$HOME`, `/dev/sda3`) | ~51,000 - 55,000 rows/s, median ~52,000, full-scan p50 ~231ms |
-| Vacuum, 100k rows + 50k deletes, per-row SQL | disk | VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum, re-insert 2.1k rows/s with and without vacuum |
+| Vacuum, 100k rows + 50k deletes, batch SQL | disk | VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum, re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s (was 7k per-row) |
 | Autocommit, 1000 rows per `INSERT ... VALUES`, 1M rows | real disk | about 16,000 - 28,000 rows/s (3 runs) |
 | Autocommit, 1 row per statement, 1 thread | real disk | about 77 rows/s (fsync-bound) |
 | Autocommit, 1 row per statement, 8 threads (adaptive group commit) | real disk | about 300 rows/s |
@@ -354,5 +354,5 @@ MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-req
 
 ## 2026-12-01 - Perf + UUID + Vacuum
 Perf: `perf_bench` 100k rows, `InsertMany` batch - 80k rows/s on `/tmp` (tmpfs), 52k rows/s on `$HOME` disk, same code, diff is disk not code. CPU 800MHz throttled during run, scan 196ms tmpfs vs 231ms disk.
-Vacuum: 100k insert + 50k delete + vacuum - vacuum helps scan (53ms vs 230ms) but not insert. Re-insert after delete is 2.1k rows/s with vacuum and without vacuum, bottleneck is delete + re-insert path, not vacuum.
+Vacuum: 100k insert + 50k delete + vacuum - vacuum helps scan (53ms vs 230ms) but not insert. Re-insert after delete is 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL, not vacuum.
 UUID: `UUID` type done, 13 tests PASS, no perf regression on `INT` path (stash test: 51k with UUID, 51k without UUID).

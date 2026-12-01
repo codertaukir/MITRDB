@@ -318,7 +318,7 @@ SHOULD done: S1/S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 DONE native UUID
 NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - backend inka wait nahi karta
 
 ### Next
-- Vacuum-insert profiling DONE: vacuum helps scan (53ms vs 230ms) but not insert, re-insert 2.1k rows/s with/without vacuum, bottleneck is delete + re-insert path
+- Vacuum-insert profiling DONE: vacuum helps scan (53ms vs 230ms) but not insert, re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL
 - Next: delete + re-insert path profile karo, vacuum_bench skip-vacuum control already proves vacuum innocent
 - M10: 70+ tables sync boot time measure karo
 - Koi bhi perf patch docs ke bina commit nahi hoga
@@ -357,4 +357,5 @@ Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred. Sirf DB ka kaam hai.
 ## 2026-12-01 - Perf + UUID + Vacuum
 Perf: perf_bench 100k rows - 80k rows/s on /tmp (tmpfs), 52k rows/s on $HOME disk, same code, diff is disk not code. CPU 800MHz throttled, scan 196ms tmpfs vs 231ms disk.
 UUID: native UUID DONE, commit e5c20d3, 13 tests PASS, no INT perf regression (stash test 51k with UUID, 51k without).
-Vacuum: 100k insert + 50k delete + vacuum - VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum. Re-insert 2.1k rows/s both ways.
+Vacuum: 100k insert + 50k delete + vacuum - VACUUM 155ms, pruned 150k versions, post-vacuum scan 53ms vs 230ms without vacuum. Re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s.
+Freelist: sync_all only on sync(), hot path write+rename, SIGKILL safe, crash test 3/3 pass (f23e115).
