@@ -2184,6 +2184,91 @@ impl BPlusTree {
         Ok(deleted_count)
     }
 
+    pub fn insert_batch_logged(
+        &self,
+        txn_id: TxnId,
+        prev_lsn: &mut Lsn,
+        sorted_kvs: &[(&[u8], &[u8])],
+    ) -> Result<usize> {
+        if sorted_kvs.is_empty() {
+            return Ok(0);
+        }
+        let _op_guard = self.bpm.acquire_op_shared();
+        let mut root_guard = self.root_page_id.write();
+        self.hint_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        THREAD_LEAF_HINTS.with(|hints| {
+            hints.borrow_mut().remove(&self.tree_id);
+        });
+        let mut inserted = 0usize;
+        while inserted < sorted_kvs.len() {
+            let target_key = sorted_kvs[inserted].0;
+            let mut leaf = self.find_leaf_page(*root_guard, target_key)?;
+            let next_first: Option<Vec<u8>> = if leaf.next_leaf_page_id == INVALID_PAGE_ID {
+                None
+            } else {
+                self.read_first_key_zero_copy(leaf.next_leaf_page_id)
+            };
+            let mut end = inserted;
+            while end < sorted_kvs.len() {
+                let k = sorted_kvs[end].0;
+                if let Some(nf) = next_first.as_ref() {
+                    if k >= nf.as_slice() {
+                        break;
+                    }
+                }
+                end += 1;
+            }
+            if end == inserted {
+                break;
+            }
+            let mut has_dup = false;
+            for i in inserted..end {
+                if leaf
+                    .keys
+                    .binary_search_by(|k| k.as_slice().cmp(sorted_kvs[i].0))
+                    .is_ok()
+                {
+                    has_dup = true;
+                    break;
+                }
+            }
+            if has_dup {
+                break;
+            }
+            let room = (self.max_keys as usize).saturating_sub(leaf.keys.len());
+            if room == 0 {
+                break;
+            }
+            if end - inserted > room {
+                end = inserted + room;
+            }
+            let mut cand = leaf.clone();
+            for i in inserted..end {
+                let (k, v) = sorted_kvs[i];
+                match cand.keys.binary_search_by(|kk| kk.as_slice().cmp(k)) {
+                    Ok(_) => {
+                        has_dup = true;
+                        break;
+                    }
+                    Err(idx) => {
+                        cand.keys.insert(idx, k.to_vec());
+                        cand.values.insert(idx, v.to_vec());
+                    }
+                }
+            }
+            if has_dup {
+                break;
+            }
+            if !cand.fits_in_page() {
+                break;
+            }
+            self.write_node(&cand, txn_id, prev_lsn)?;
+            inserted = end;
+        }
+        Ok(inserted)
+    }
+
     fn rebalance_leaf(
         &self,
         root_guard: &mut PageId,
@@ -3001,6 +3086,51 @@ mod tests {
                 assert_eq!(res, Some(b"val".to_vec()), "Key {} should exist", i);
             }
         }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_btree_insert_batch_logged_multi_leaf() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mitrdb_batch_ins_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let dm = Arc::new(DiskManager::open_or_create(temp_dir.join("test.db")).unwrap());
+        let wm = Arc::new(WalManager::open_or_create(temp_dir.join("test.wal")).unwrap());
+        let bpm = Arc::new(BufferPoolManager::new(dm, 64));
+        let tree = BPlusTree::create(bpm, Some(wm), 64).unwrap();
+        let mut lsn = 0;
+        let keys: Vec<Vec<u8>> = (0..10)
+            .map(|i| format!("key_{:04}", i).into_bytes())
+            .collect();
+        for k in &keys {
+            tree.insert_logged(1, &mut lsn, k, b"val").unwrap();
+        }
+        let new_keys: Vec<Vec<u8>> = (200..220)
+            .map(|i| format!("key_{:04}", i).into_bytes())
+            .collect();
+        let kvs: Vec<(Vec<u8>, Vec<u8>)> = new_keys
+            .iter()
+            .map(|k| (k.clone(), b"nval".to_vec()))
+            .collect();
+        let slices: Vec<_> = kvs
+            .iter()
+            .map(|(k, v)| (k.as_slice(), v.as_slice()))
+            .collect();
+        let inserted = tree.insert_batch_logged(1, &mut lsn, &slices).unwrap();
+        assert_eq!(inserted, 20);
+        for k in &new_keys {
+            assert_eq!(tree.get(k).unwrap(), Some(b"nval".to_vec()));
+        }
+        for k in &keys {
+            assert_eq!(tree.get(k).unwrap(), Some(b"val".to_vec()));
+        }
+        let dup = tree.insert_batch_logged(1, &mut lsn, &slices).unwrap();
+        assert_eq!(dup, 0);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
