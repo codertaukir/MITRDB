@@ -1841,6 +1841,20 @@ impl TxnManager {
         let scan_res = (|| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             let bounds_started = std::time::Instant::now();
             let chain_epoch0 = self.chain_epoch.load(Ordering::SeqCst);
+            let fast_path_candidate = (isolation == IsolationLevel::ReadCommitted
+                || isolation == IsolationLevel::SnapshotIsolation)
+                && (isolation != IsolationLevel::SnapshotIsolation
+                    || self.oracle_ts.load(Ordering::SeqCst) == read_ts)
+                && {
+                    let txns = self.lock_all_txn_shards();
+                    !txns.iter().any(|(id, ctx)| {
+                        (*id != txn_id
+                            && (ctx.state == TxnState::Active
+                                || ctx.state == TxnState::Committing
+                                || ctx.in_rollback))
+                            || (*id == txn_id && ctx.in_rollback)
+                    })
+                };
             let mut raw_values: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
             let tree_metrics_before = profile_scan.then(|| GLOBAL_METRICS.snapshot());
             let tree_range_started = std::time::Instant::now();
@@ -1865,6 +1879,55 @@ impl TxnManager {
                     (0, 0, 0, 0)
                 };
 
+            if fast_path_candidate {
+                let chain_epoch_after = self.chain_epoch.load(Ordering::SeqCst);
+                let oracle_after = self.oracle_ts.load(Ordering::SeqCst);
+                if chain_epoch_after == chain_epoch0
+                    && (isolation != IsolationLevel::SnapshotIsolation || oracle_after == read_ts)
+                {
+                    let has_writer_after = {
+                        let txns = self.lock_all_txn_shards();
+                        txns.iter().any(|(id, ctx)| {
+                            (*id != txn_id
+                                && (ctx.state == TxnState::Active
+                                    || ctx.state == TxnState::Committing
+                                    || ctx.in_rollback))
+                                || (*id == txn_id && ctx.in_rollback)
+                        })
+                    };
+                    if !has_writer_after {
+                        {
+                            let mut txns = self.txn_shard(txn_id).lock();
+                            if let Some(ctx) = txns.get_mut(&txn_id) {
+                                ctx.read_keys.insert(Self::scoped_key(tree, &[]));
+                            }
+                        }
+                        if profile_scan {
+                            println!(
+                                "[PROFILE SCAN] total={:?} bounds_total={:?} tree_range={:?} tree_page_reads={} tree_buffer_hits={} tree_buffer_misses={} tree_buffer_evictions={} candidate_collect={:?} mvcc_index_merge={:?} direct_lock={:?} serializable_locks={:?} mvcc_resolution={:?} fallback_value_lookup={:?} raw_entries={} mvcc_index_keys_inspected={} candidates={} no_mvcc_chain={}",
+                                scan_started.elapsed(),
+                                bounds_started.elapsed(),
+                                tree_range_elapsed,
+                                tree_page_reads,
+                                tree_buffer_hits,
+                                tree_buffer_misses,
+                                tree_buffer_evictions,
+                                std::time::Duration::ZERO,
+                                std::time::Duration::ZERO,
+                                direct_lock_elapsed,
+                                std::time::Duration::ZERO,
+                                std::time::Duration::ZERO,
+                                std::time::Duration::ZERO,
+                                raw_entries.len(),
+                                0,
+                                raw_entries.len(),
+                                0,
+                            );
+                        }
+                        return Ok(raw_entries);
+                    }
+                }
+            }
             let candidate_collect_started = std::time::Instant::now();
             let raw_entry_count = raw_entries.len();
             let mut candidate_keys: BTreeSet<Vec<u8>> =
