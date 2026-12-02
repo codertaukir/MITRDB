@@ -140,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         sql.push(';');
         server.execute_sql(&sql)?;
-        if (batch_end - total_rows) % 10000 == 0 {
+        if (batch_end - total_rows).is_multiple_of(10000) {
             println!(
                 "    -> Re-inserted {} / {} in {:.3}s",
                 batch_end - total_rows,
