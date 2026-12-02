@@ -319,6 +319,17 @@ MUST done: M1-M10 sab done - M4/M5 C1/C2, M6 SAVEPOINT c36e383, M10 C4
 SHOULD done: S1/S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 DONE native UUID
 NICE baki: JSON TEXT me, FTS nahi, LISTEN/NOTIFY Redis pe, Postgres wire nahi - backend inka wait nahi karta
 
+### Tokio Network-Only - DONE 2026-12-02 (b21e373)
+- User -> Server (Tokio) -> DB, DB direct nahi. Tokio: accept + TLS + AUTH + framing, DB spawn_blocking. Purana TCP fallback rakha hai, BLOB Tokio pe abhi nahi.
+- tokio_basic PASS, tokio_fast_users TLS+AUTH PASS. 32 users batch-100: Tokio 11078 rows/s vs purana 10784 rows/s, p99 661ms vs 825ms — parity.
+- Soak VM: 1/5/10 min PASS, growth 0-1MB. 30 min skip.
+
+### Next - Fast kaise kare (soch ke, order me)
+- 1. Batch B-tree leaf-latch: 100 rows jo 2-3 leaf me jate hai, unko 1 latch me daalo, per-row latch khatam. Sabse bada win, par split + hint invalidation sambhal ke.
+- 2. WAL group-commit: 32 txn ek saath WAL mutex pe ladte hai, leader ek baar me flush kare.
+- 3. Tokio tune: worker 4 -> CPU count, len+payload ek vectored write me, per-frame timeout timer hatake per-conn deadline.
+- 4. DB worker pool: spawn_blocking ki jagah dedicated DB threads + bounded channel, blocking pool se contention khatam.
+
 ### Next
 - Vacuum-insert profiling DONE: vacuum helps scan (53ms vs 230ms) but not insert, re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL
 - Next: delete + re-insert path profile karo, vacuum_bench skip-vacuum control already proves vacuum innocent

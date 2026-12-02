@@ -364,6 +364,14 @@ TCP `ASYNC <SQL>` prefix: normal message Async, default Sync (payment). `execute
 1-row/frame: 16 user 7261 rows/s p50 1.42ms, 64 user 6530-8339 rows/s, 128 user 8421 rows/s p99 96-190ms - throughput flat, bottleneck per-frame + contention, sirf Async nahi.
 Batch-100/frame: 64 user 59680 rows/s, 0.96ms/row, 0 error - batching hi asli fix hai. Tokio network-only aage, multi-node hold pe hai.
 
+## 2026-12-02 - Tokio Network-Only (User -> Server -> DB)
+Architecture: User -> Server (Tokio) -> DB. DB kabhi direct user se baat nahi karta. Tokio sirf Server ka network hissa hai — accept + TLS + AUTH + framing. DB wahi sync/blocking, `spawn_blocking` se. Purana TCP server fallback ke liye rakha hai. Tokio pe BLOB abhi `BLOB_NOT_SUPPORTED_TOKIO` deta hai, BLOB ke liye purana server use karo.
+Commit: b21e373 Tokio network-only: accept + TLS + AUTH + framing, DB via spawn_blocking.
+Tests: `tokio_basic_probe` PASS — PING + CREATE + INSERT + SELECT + ASYNC + QUIT. `tokio_fast_users_probe` PASS — TLS + AUTH, 16 users batch-10 8000 rows errs 0, 32 users batch-100 320000 rows errs 0.
+Numbers (same load, same VM): 16 users batch-10 cold — Tokio 3947 rows/s vs purana 8790 rows/s (cold-start farak). 32 users batch-100 warm — Tokio 11078 rows/s vs purana 10784 rows/s, req p50 276ms vs 271ms, p99 661ms vs 825ms — barabar, Tokio p99 thoda behtar. Handshake Tokio 10ms vs purana 1ms — TLS async scheduling, tune baki hai.
+Soak (VM): 1 min PASS 20 rounds growth 0MB, 5 min PASS 139 rounds growth 0MB, 10 min PASS 294 rounds growth 1MB. 30 min user ne stop karwaya, skip.
+Aage fast karne ke liye: batch B-tree leaf-latch (1 leaf lock me 100 rows), WAL group-commit, Tokio worker + vectored write, DB worker pool — neeche Next me.
+
 ## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
 
 Durability: normal messages Async, payment/important Sync. Async = background sync 10ms, power-crash loss max 10ms, process-crash 0 loss. Sync = 0 loss, path unchanged.
