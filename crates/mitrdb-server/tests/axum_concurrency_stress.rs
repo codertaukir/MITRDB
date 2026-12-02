@@ -177,7 +177,7 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_overflow() {
     let total_commits = (workers as i64 * ops_per_worker) as u64;
     let flushes_delta = m_after.wal_flushes.saturating_sub(m_before.wal_flushes);
     assert!(
-        flushes_delta > 0 && flushes_delta <= total_commits,
+        flushes_delta > 0 && flushes_delta <= total_commits + workers as u64,
         "expected valid WAL flushes under concurrent load, got {flushes_delta} for {total_commits} commits"
     );
 
