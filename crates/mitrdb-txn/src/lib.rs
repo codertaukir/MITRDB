@@ -2475,10 +2475,32 @@ impl TxnManager {
             }
             (ctx.isolation, ctx.read_ts)
         };
-        for (key, _) in kvs {
-            let skey = Self::scoped_key(tree, key);
-            let versions = self.mvcc_shard(&skey).lock();
-            if let Some(chain) = versions.get(&skey)
+        let mut sorted: Vec<&(Vec<u8>, Vec<u8>)> = kvs.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for w in sorted.windows(2) {
+            if w[0].0 == w[1].0 {
+                return Err(Error::WriteConflict("Duplicate key in batch".to_string()));
+            }
+        }
+        let skeys: Vec<Vec<u8>> = sorted
+            .iter()
+            .map(|(k, _)| Self::scoped_key(tree, k))
+            .collect();
+        let mut shard_indices: Vec<usize> = skeys.iter().map(|s| lock_shard_idx(s)).collect();
+        shard_indices.sort_unstable();
+        shard_indices.dedup();
+        let mut guards = Vec::new();
+        let mut shard_to_pos = std::collections::HashMap::new();
+        for idx in shard_indices.iter() {
+            shard_to_pos.insert(*idx, guards.len());
+            guards.push(self.mvcc_shards[*idx].lock());
+        }
+        for (i, (_key, _)) in sorted.iter().enumerate() {
+            let skey = &skeys[i];
+            let shard_idx = lock_shard_idx(skey);
+            let pos = shard_to_pos[&shard_idx];
+            let versions = &guards[pos];
+            if let Some(chain) = versions.get(skey)
                 && let Some(latest) = chain.last()
                 && latest.xmin != txn_id
             {
@@ -2525,57 +2547,80 @@ impl TxnManager {
             let txns = self.txn_shard(txn_id).lock();
             txns.get(&txn_id).map(|c| c.last_lsn).unwrap_or(0)
         };
-        for (key, val) in kvs {
-            let skey = Self::scoped_key(tree, key);
-            let mut versions = self.mvcc_shard(&skey).lock();
-            let chain = versions.entry(skey.clone()).or_default();
-            if let Some(prev) = chain.last_mut() {
-                if prev.xmax.is_none() {
-                    if prev.xmin == txn_id {
-                        prev.value = Some(val.clone());
-                    } else {
-                        prev.xmax = Some(txn_id);
-                        chain.push(VersionedValue {
-                            xmin: txn_id,
-                            xmax: None,
-                            value: Some(val.clone()),
-                        });
-                    }
-                } else {
-                    chain.push(VersionedValue {
-                        xmin: txn_id,
-                        xmax: None,
-                        value: Some(val.clone()),
-                    });
-                }
-            } else {
-                chain.push(VersionedValue {
-                    xmin: txn_id,
-                    xmax: None,
-                    value: Some(val.clone()),
-                });
-            }
-            versions.index_tree_key(Self::tree_scope_prefix(tree), key);
-        }
-        let slices: Vec<_> = kvs
+        let slices: Vec<_> = sorted
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_slice()))
             .collect();
-        let inserted = tree.insert_batch_logged(txn_id, &mut last_lsn, &slices)?;
-        {
-            let mut txns = self.txn_shard(txn_id).lock();
-            if let Some(ctx) = txns.get_mut(&txn_id) {
-                ctx.last_lsn = last_lsn;
-                for (key, _) in kvs.iter().take(inserted) {
-                    ctx.write_set.push(UndoAction::BTreeKey {
-                        tree: tree.clone(),
-                        key: key.clone(),
-                        old_value: None,
-                    });
+        let batch_res = tree.try_insert_batch_single_leaf(txn_id, &mut last_lsn, &slices);
+        match batch_res {
+            Err(e) => {
+                drop(guards);
+                Err(e)
+            }
+            Ok(None) => {
+                drop(guards);
+                for (k, v) in sorted.iter() {
+                    let old = self.put_pre_locked(txn_id, tree, k, v)?;
+                    if old.is_some() {
+                        return Err(Error::WriteConflict(
+                            "Duplicate key in batch fallback".to_string(),
+                        ));
+                    }
                 }
+                Ok(kvs.len())
+            }
+            Ok(Some(n)) => {
+                for (i, (key, val)) in sorted.iter().enumerate() {
+                    let skey = &skeys[i];
+                    let shard_idx = lock_shard_idx(skey);
+                    let pos = shard_to_pos[&shard_idx];
+                    let versions = &mut guards[pos];
+                    let chain = versions.entry(skey.clone()).or_default();
+                    if let Some(prev) = chain.last_mut() {
+                        if prev.xmax.is_none() {
+                            if prev.xmin == txn_id {
+                                prev.value = Some((*val).clone());
+                            } else {
+                                prev.xmax = Some(txn_id);
+                                chain.push(VersionedValue {
+                                    xmin: txn_id,
+                                    xmax: None,
+                                    value: Some((*val).clone()),
+                                });
+                            }
+                        } else {
+                            chain.push(VersionedValue {
+                                xmin: txn_id,
+                                xmax: None,
+                                value: Some((*val).clone()),
+                            });
+                        }
+                    } else {
+                        chain.push(VersionedValue {
+                            xmin: txn_id,
+                            xmax: None,
+                            value: Some((*val).clone()),
+                        });
+                    }
+                    versions.index_tree_key(Self::tree_scope_prefix(tree), key);
+                }
+                {
+                    let mut txns = self.txn_shard(txn_id).lock();
+                    if let Some(ctx) = txns.get_mut(&txn_id) {
+                        ctx.last_lsn = last_lsn;
+                        for (key, _) in sorted.iter() {
+                            ctx.write_set.push(UndoAction::BTreeKey {
+                                tree: tree.clone(),
+                                key: (*key).clone(),
+                                old_value: None,
+                            });
+                        }
+                    }
+                }
+                drop(guards);
+                Ok(n)
             }
         }
-        Ok(inserted)
     }
 
     pub fn delete(&self, txn_id: TxnId, tree: &Arc<BPlusTree>, key: &[u8]) -> Result<bool> {
@@ -3665,5 +3710,110 @@ mod mvcc_tree_index_tests {
             store.keys_in_range(tree, &KeyRange::full()),
             vec![b"visible".to_vec()]
         );
+    }
+
+    #[test]
+    fn put_batch_single_leaf_insert_duplicate_and_rollback() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mitrdb_batch_txn_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let dm = Arc::new(
+            mitrdb_storage::DiskManager::open_or_create(temp_dir.join("test.db")).unwrap(),
+        );
+        let wm = Arc::new(WalManager::open_or_create(temp_dir.join("test.wal")).unwrap());
+        let bpm = Arc::new(BufferPoolManager::new(dm, 64));
+        let tree = Arc::new(BPlusTree::create(bpm.clone(), Some(wm.clone()), 256).unwrap());
+        let mgr = TxnManager::with_storage(wm.clone(), bpm.clone());
+        let kvs: Vec<(Vec<u8>, Vec<u8>)> = (0..100)
+            .map(|i| {
+                (
+                    format!("b{:05}", i).into_bytes(),
+                    format!("v{}", i).into_bytes(),
+                )
+            })
+            .collect();
+        let txn1 = mgr.begin().unwrap();
+        let n = mgr.put_batch_pre_locked(txn1, &tree, &kvs).unwrap();
+        assert_eq!(n, 100);
+        mgr.commit(txn1).unwrap();
+        for (k, v) in &kvs {
+            assert_eq!(tree.get(k).unwrap(), Some(v.clone()));
+        }
+        let txn2 = mgr.begin().unwrap();
+        let dup = mgr.put_batch_pre_locked(txn2, &tree, &kvs);
+        assert!(dup.is_err(), "duplicate batch must Err, got {:?}", dup);
+        mgr.abort(txn2).unwrap();
+        for (k, v) in &kvs {
+            assert_eq!(tree.get(k).unwrap(), Some(v.clone()));
+        }
+        let kvs2: Vec<(Vec<u8>, Vec<u8>)> = (100..200)
+            .map(|i| {
+                (
+                    format!("b{:05}", i).into_bytes(),
+                    format!("v{}", i).into_bytes(),
+                )
+            })
+            .collect();
+        let txn3 = mgr.begin().unwrap();
+        let n3 = mgr.put_batch_pre_locked(txn3, &tree, &kvs2).unwrap();
+        assert_eq!(n3, 100);
+        mgr.abort(txn3).unwrap();
+        for (k, _) in &kvs2 {
+            assert_eq!(
+                tree.get(k).unwrap(),
+                None,
+                "aborted batch must not be visible"
+            );
+        }
+        for (k, v) in &kvs {
+            assert_eq!(tree.get(k).unwrap(), Some(v.clone()));
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn put_batch_multi_leaf_fallback() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mitrdb_batch_multi_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let dm = Arc::new(
+            mitrdb_storage::DiskManager::open_or_create(temp_dir.join("test.db")).unwrap(),
+        );
+        let wm = Arc::new(WalManager::open_or_create(temp_dir.join("test.wal")).unwrap());
+        let bpm = Arc::new(BufferPoolManager::new(dm, 64));
+        let tree = Arc::new(BPlusTree::create(bpm.clone(), Some(wm.clone()), 16).unwrap());
+        let mgr = TxnManager::with_storage(wm.clone(), bpm.clone());
+        let base: Vec<(Vec<u8>, Vec<u8>)> = (0..100)
+            .map(|i| (format!("k{:05}", i).into_bytes(), b"base".to_vec()))
+            .collect();
+        let txn0 = mgr.begin().unwrap();
+        for (k, v) in &base {
+            let old = mgr.put_pre_locked(txn0, &tree, k, v).unwrap();
+            assert!(old.is_none());
+        }
+        mgr.commit(txn0).unwrap();
+        let spread: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"a00000".to_vec(), b"n1".to_vec()),
+            (b"m00000".to_vec(), b"n2".to_vec()),
+            (b"z00000".to_vec(), b"n3".to_vec()),
+        ];
+        let txn1 = mgr.begin().unwrap();
+        let n = mgr.put_batch_pre_locked(txn1, &tree, &spread).unwrap();
+        assert_eq!(n, 3);
+        mgr.commit(txn1).unwrap();
+        for (k, v) in &spread {
+            assert_eq!(tree.get(k).unwrap(), Some(v.clone()));
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

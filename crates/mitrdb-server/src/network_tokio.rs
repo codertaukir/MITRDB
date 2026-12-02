@@ -1,16 +1,18 @@
-
+use crate::network::{constant_time_eq, error_json, load_tls_config, success_json};
+use crate::{Server, TcpServerConfig};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::{self, JoinHandle as StdJoin};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
-use crate::{Server, TcpServerConfig};
-use crate::network::{constant_time_eq, error_json, load_tls_config, success_json};
 
 type TokioAuthMap = Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>;
 
@@ -21,55 +23,86 @@ pub struct TokioTcpHandle {
 }
 
 impl TokioTcpHandle {
-    pub fn shutdown(&self) { self.shutdown.store(true, Ordering::Release); }
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
     pub fn join(mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() { let _ = t.join(); }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
-pub fn spawn_tokio_tcp_server(server: Arc<Server>, config: TcpServerConfig) -> io::Result<TokioTcpHandle> {
+pub fn spawn_tokio_tcp_server(
+    server: Arc<Server>,
+    config: TcpServerConfig,
+) -> io::Result<TokioTcpHandle> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown2 = shutdown.clone();
     let (tx, rx) = std::sync::mpsc::channel::<io::Result<SocketAddr>>();
     let th = thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+        {
             Ok(r) => r,
-            Err(e) => { let _ = tx.send(Err(e)); return; }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
         };
         rt.block_on(async move {
-            if let Err(e) = run_tokio_server(server, config, shutdown2, tx.clone()).await { let _ = tx.send(Err(e)); }
+            if let Err(e) = run_tokio_server(server, config, shutdown2, tx.clone()).await {
+                let _ = tx.send(Err(e));
+            }
         });
     });
-    let bound = rx.recv().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("tokio spawn failed: {e}")))??;
-    Ok(TokioTcpHandle { shutdown, thread: Some(th), bound_addr: bound })
+    let bound = rx
+        .recv()
+        .map_err(|e| io::Error::other(format!("tokio spawn failed: {e}")))??;
+    Ok(TokioTcpHandle {
+        shutdown,
+        thread: Some(th),
+        bound_addr: bound,
+    })
 }
 
-async fn run_tokio_server(server: Arc<Server>, config: TcpServerConfig, shutdown: Arc<AtomicBool>, tx: std::sync::mpsc::Sender<io::Result<SocketAddr>>) -> io::Result<SocketAddr> {
+async fn run_tokio_server(
+    server: Arc<Server>,
+    config: TcpServerConfig,
+    shutdown: Arc<AtomicBool>,
+    tx: std::sync::mpsc::Sender<io::Result<SocketAddr>>,
+) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let bound = listener.local_addr()?;
     let _ = tx.send(Ok(bound));
     let acceptor: Option<TlsAcceptor> = match (&config.tls_cert_path, &config.tls_key_path) {
         (Some(cert), Some(key)) => {
-            let cfg = load_tls_config(cert, key).map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let cfg = load_tls_config(cert, key).map_err(|e| io::Error::other(e.to_string()))?;
             Some(TlsAcceptor::from(cfg))
-        },
+        }
         _ => None,
     };
     let sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let auth_map: TokioAuthMap = Arc::new(Mutex::new(HashMap::new()));
     loop {
-        if shutdown.load(Ordering::Acquire) { break; }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let accept_fut = listener.accept();
         let accepted = tokio::time::timeout(Duration::from_millis(100), accept_fut).await;
         let (stream, peer) = match accepted {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                if shutdown.load(Ordering::Acquire) { break; }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let _ = e;
                 continue;
-            },
+            }
             Err(_) => continue,
         };
         let _ = stream.set_nodelay(true);
@@ -85,9 +118,8 @@ async fn run_tokio_server(server: Arc<Server>, config: TcpServerConfig, shutdown
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(a) = acc {
-                match a.accept(stream).await {
-                    Ok(tls) => { serve_conn(tls, peer, srv, cfg, sd, am).await; },
-                    Err(_) => {},
+                if let Ok(tls) = a.accept(stream).await {
+                    serve_conn(tls, peer, srv, cfg, sd, am).await;
                 }
             } else {
                 serve_conn(stream, peer, srv, cfg, sd, am).await;
@@ -97,10 +129,24 @@ async fn run_tokio_server(server: Arc<Server>, config: TcpServerConfig, shutdown
     Ok(bound)
 }
 
-async fn serve_conn<S>(mut stream: S, peer: SocketAddr, server: Arc<Server>, config: TcpServerConfig, _shutdown: Arc<AtomicBool>, auth_map: TokioAuthMap)
-where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+async fn serve_conn<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    server: Arc<Server>,
+    config: TcpServerConfig,
+    _shutdown: Arc<AtomicBool>,
+    auth_map: TokioAuthMap,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let peer_ip = peer.ip();
-    let hello = match read_frame_tokio(&mut stream, config.max_frame_bytes, config.handshake_timeout).await {
+    let hello = match read_frame_tokio(
+        &mut stream,
+        config.max_frame_bytes,
+        config.handshake_timeout,
+    )
+    .await
+    {
         Ok(Some(v)) => v,
         _ => return,
     };
@@ -108,60 +154,111 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"PROTOCOL_MISMATCH\",\"error\":\"send MITRDB/1 as the first frame\"}".to_vec(), config.max_frame_bytes).await;
         return;
     }
-    let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"ok\",\"protocol\":\"MITRDB/1\"}".to_vec(), config.max_frame_bytes).await;
+    let _ = write_frame_tokio(
+        &mut stream,
+        &b"{\"status\":\"ok\",\"protocol\":\"MITRDB/1\"}".to_vec(),
+        config.max_frame_bytes,
+    )
+    .await;
     if let Some(expected) = &config.auth_token {
         if auth_limited(&auth_map, peer_ip, Instant::now()) {
             let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"AUTH_RATE_LIMITED\",\"error\":\"authentication temporarily rate limited\"}".to_vec(), config.max_frame_bytes).await;
             return;
         }
-        let auth_frame = match read_frame_tokio(&mut stream, config.max_frame_bytes, config.handshake_timeout).await {
+        let auth_frame = match read_frame_tokio(
+            &mut stream,
+            config.max_frame_bytes,
+            config.handshake_timeout,
+        )
+        .await
+        {
             Ok(Some(v)) => v,
             _ => return,
         };
         let supplied = String::from_utf8_lossy(&auth_frame);
-        let ok = supplied.strip_prefix("AUTH ").map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes())).unwrap_or(false);
+        let ok = supplied
+            .strip_prefix("AUTH ")
+            .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
         if !ok {
             record_auth_fail(&auth_map, peer_ip, Instant::now());
             let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"AUTH_FAILED\",\"error\":\"authentication failed\"}".to_vec(), config.max_frame_bytes).await;
             return;
         }
         clear_auth_fail(&auth_map, peer_ip);
-        let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"ok\",\"authenticated\":true}".to_vec(), config.max_frame_bytes).await;
+        let _ = write_frame_tokio(
+            &mut stream,
+            &b"{\"status\":\"ok\",\"authenticated\":true}".to_vec(),
+            config.max_frame_bytes,
+        )
+        .await;
     }
     let session_id = server.create_session();
     loop {
-        let req_bytes = match read_frame_tokio(&mut stream, config.max_frame_bytes, config.frame_timeout).await {
-            Ok(Some(v)) => v,
-            Ok(None) => break,
-            Err(_) => break,
-        };
+        let req_bytes =
+            match read_frame_tokio(&mut stream, config.max_frame_bytes, config.frame_timeout).await
+            {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(_) => break,
+            };
         let req_str = String::from_utf8_lossy(&req_bytes).to_string();
         let upper = req_str.to_ascii_uppercase();
         if upper.starts_with("BLOB_") {
-            let _ = write_frame_tokio(&mut stream, &error_json("BLOB_NOT_SUPPORTED_TOKIO", "BLOB on Tokio not yet enabled, use old TCP server").into_bytes(), config.max_frame_bytes).await;
+            let _ = write_frame_tokio(
+                &mut stream,
+                &error_json(
+                    "BLOB_NOT_SUPPORTED_TOKIO",
+                    "BLOB on Tokio not yet enabled, use old TCP server",
+                )
+                .into_bytes(),
+                config.max_frame_bytes,
+            )
+            .await;
             continue;
         }
         if req_str.eq_ignore_ascii_case("PING") {
-            let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"ok\",\"result\":\"PONG\"}".to_vec(), config.max_frame_bytes).await;
+            let _ = write_frame_tokio(
+                &mut stream,
+                &b"{\"status\":\"ok\",\"result\":\"PONG\"}".to_vec(),
+                config.max_frame_bytes,
+            )
+            .await;
             continue;
         }
         if req_str.eq_ignore_ascii_case("HEALTH") {
-            let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"ok\",\"result\":\"READY\"}".to_vec(), config.max_frame_bytes).await;
+            let _ = write_frame_tokio(
+                &mut stream,
+                &b"{\"status\":\"ok\",\"result\":\"READY\"}".to_vec(),
+                config.max_frame_bytes,
+            )
+            .await;
             continue;
         }
         if req_str.eq_ignore_ascii_case("QUIT") {
-            let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"ok\",\"result\":\"BYE\"}".to_vec(), config.max_frame_bytes).await;
+            let _ = write_frame_tokio(
+                &mut stream,
+                &b"{\"status\":\"ok\",\"result\":\"BYE\"}".to_vec(),
+                config.max_frame_bytes,
+            )
+            .await;
             break;
         }
         if req_str.is_empty() {
-            let _ = write_frame_tokio(&mut stream, &error_json("EMPTY_REQUEST", "request frame is empty").into_bytes(), config.max_frame_bytes).await;
+            let _ = write_frame_tokio(
+                &mut stream,
+                &error_json("EMPTY_REQUEST", "request frame is empty").into_bytes(),
+                config.max_frame_bytes,
+            )
+            .await;
             continue;
         }
-        let (is_async, sql_owned) = if req_str.len() >= 6 && req_str[..6].eq_ignore_ascii_case("ASYNC ") {
-            (true, req_str[6..].trim_start().to_string())
-        } else {
-            (false, req_str.clone())
-        };
+        let (is_async, sql_owned) =
+            if req_str.len() >= 6 && req_str[..6].eq_ignore_ascii_case("ASYNC ") {
+                (true, req_str[6..].trim_start().to_string())
+            } else {
+                (false, req_str.clone())
+            };
         let srv2 = server.clone();
         let resp = tokio::task::spawn_blocking(move || {
             if is_async {
@@ -175,24 +272,40 @@ where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                     Err(e) => error_json("SQL_ERROR", &e.to_string()),
                 }
             }
-        }).await.unwrap_or_else(|_| error_json("SQL_ERROR", "spawn_blocking failed"));
+        })
+        .await
+        .unwrap_or_else(|_| error_json("SQL_ERROR", "spawn_blocking failed"));
         let _ = write_frame_tokio(&mut stream, &resp.into_bytes(), config.max_frame_bytes).await;
     }
     let _ = server.close_session(session_id);
 }
 
-async fn read_frame_tokio<S>(stream: &mut S, max_frame: usize, timeout_dur: Duration) -> io::Result<Option<Vec<u8>>>
-where S: AsyncRead + Unpin {
+async fn read_frame_tokio<S>(
+    stream: &mut S,
+    max_frame: usize,
+    timeout_dur: Duration,
+) -> io::Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + Unpin,
+{
     let mut header = [0u8; 4];
     let read_res = tokio::time::timeout(timeout_dur, stream.read_exact(&mut header)).await;
-    let n_res = match read_res { Ok(v) => v, Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "frame timeout")) };
+    let n_res = match read_res {
+        Ok(v) => v,
+        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "frame timeout")),
+    };
     match n_res {
-        Ok(_) => {},
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
     let len = u32::from_be_bytes(header) as usize;
-    if len > max_frame { return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large")); }
+    if len > max_frame {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
     let mut body = vec![0u8; len];
     let read2 = tokio::time::timeout(timeout_dur, stream.read_exact(&mut body)).await;
     match read2 {
@@ -203,8 +316,15 @@ where S: AsyncRead + Unpin {
 }
 
 async fn write_frame_tokio<S>(stream: &mut S, payload: &Vec<u8>, max_frame: usize) -> io::Result<()>
-where S: AsyncWrite + Unpin {
-    if payload.len() > max_frame { return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large")); }
+where
+    S: AsyncWrite + Unpin,
+{
+    if payload.len() > max_frame {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "response too large",
+        ));
+    }
     let len_bytes = (payload.len() as u32).to_be_bytes();
     stream.write_all(&len_bytes).await?;
     stream.write_all(payload).await?;
@@ -212,12 +332,24 @@ where S: AsyncWrite + Unpin {
 }
 
 fn prune_failures(list: &mut VecDeque<Instant>, now: Instant) {
-    while list.front().is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60)) { list.pop_front(); }
+    while list
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(60))
+    {
+        list.pop_front();
+    }
 }
 fn auth_limited(map: &TokioAuthMap, ip: IpAddr, now: Instant) -> bool {
-    let Ok(mut m) = map.lock() else { return true; };
-    if !m.contains_key(&ip) && m.len() >= 4096 { return true; }
-    if let Some(v) = m.get_mut(&ip) { prune_failures(v, now); return v.len() >= 5; }
+    let Ok(mut m) = map.lock() else {
+        return true;
+    };
+    if !m.contains_key(&ip) && m.len() >= 4096 {
+        return true;
+    }
+    if let Some(v) = m.get_mut(&ip) {
+        prune_failures(v, now);
+        return v.len() >= 5;
+    }
     false
 }
 fn record_auth_fail(map: &TokioAuthMap, ip: IpAddr, now: Instant) {
@@ -228,5 +360,7 @@ fn record_auth_fail(map: &TokioAuthMap, ip: IpAddr, now: Instant) {
     }
 }
 fn clear_auth_fail(map: &TokioAuthMap, ip: IpAddr) {
-    if let Ok(mut m) = map.lock() { m.remove(&ip); }
+    if let Ok(mut m) = map.lock() {
+        m.remove(&ip);
+    }
 }

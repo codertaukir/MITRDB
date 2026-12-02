@@ -8,8 +8,6 @@ struct User {
 #[allow(non_upper_case_globals)]
 impl User {
     const id: Col<User, i64> = Col::new("id");
-    const email: Col<User, String> = Col::new("email");
-    const age: Col<User, Option<i32>> = Col::new("age");
 }
 impl Model for User {
     const TABLE: &'static str = "users";

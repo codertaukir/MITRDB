@@ -2268,6 +2268,84 @@ impl BPlusTree {
         Ok(inserted)
     }
 
+    /// Single-leaf fast-path batch: 1 latch + 1 WAL + 1 page-write for whole batch.
+    /// Returns Ok(Some(n)) = inserted n, Ok(None) = fallback to per-row (multi-leaf / needs split),
+    /// Err(WriteConflict) = duplicate, nothing written.
+    pub fn try_insert_batch_single_leaf(
+        &self,
+        txn_id: TxnId,
+        prev_lsn: &mut Lsn,
+        sorted_kvs: &[(&[u8], &[u8])],
+    ) -> Result<Option<usize>> {
+        if sorted_kvs.is_empty() {
+            return Ok(Some(0));
+        }
+        // Batch me hi duplicate ya unsorted -> duplicate = Err, unsorted = fallback (per-row handles it)
+        for w in sorted_kvs.windows(2) {
+            if w[0].0 >= w[1].0 {
+                if w[0].0 == w[1].0 {
+                    return Err(Error::WriteConflict("Duplicate key in batch".to_string()));
+                }
+                return Ok(None);
+            }
+        }
+        let _op_guard = self.bpm.acquire_op_shared();
+        let root_id = self.root_page_id();
+        let first_leaf = self.find_leaf_page_id(root_id, sorted_kvs[0].0)?;
+        for &(k, _) in sorted_kvs.iter().skip(1) {
+            if self.find_leaf_page_id(root_id, k)? != first_leaf {
+                return Ok(None);
+            }
+        }
+        let _split_guard = self.split_mutex.lock();
+        let _leaf_latch = self.leaf_latches[(first_leaf as usize) & 63].lock();
+        let leaf = self.read_node(first_leaf)?;
+        if !leaf.is_leaf {
+            return Ok(None);
+        }
+        if leaf.next_leaf_page_id != INVALID_PAGE_ID {
+            if let Some(nf) = self.read_first_key_zero_copy(leaf.next_leaf_page_id) {
+                for &(k, _) in sorted_kvs.iter() {
+                    if k >= nf.as_slice() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        for &(k, _) in sorted_kvs.iter() {
+            if leaf
+                .keys
+                .binary_search_by(|kk| kk.as_slice().cmp(k))
+                .is_ok()
+            {
+                return Err(Error::WriteConflict("Duplicate key in batch".to_string()));
+            }
+        }
+        if leaf.keys.len() + sorted_kvs.len() > (self.max_keys as usize) {
+            return Ok(None);
+        }
+        let mut cand = leaf.clone();
+        for &(k, v) in sorted_kvs.iter() {
+            match cand.keys.binary_search_by(|kk| kk.as_slice().cmp(k)) {
+                Ok(_) => return Err(Error::WriteConflict("Duplicate key in batch".to_string())),
+                Err(idx) => {
+                    cand.keys.insert(idx, k.to_vec());
+                    cand.values.insert(idx, v.to_vec());
+                }
+            }
+        }
+        if !cand.fits_in_page() {
+            return Ok(None);
+        }
+        self.write_node(&cand, txn_id, prev_lsn)?;
+        self.hint_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        THREAD_LEAF_HINTS.with(|hints| {
+            hints.borrow_mut().remove(&self.tree_id);
+        });
+        Ok(Some(sorted_kvs.len()))
+    }
+
     fn rebalance_leaf(
         &self,
         root_guard: &mut PageId,
