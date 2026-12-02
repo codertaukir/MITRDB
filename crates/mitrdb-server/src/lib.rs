@@ -451,7 +451,11 @@ impl Server {
     }
 
     /// TCP fast-user: same as execute_in_session but commit_async. Normal messages only, payment use Sync.
-    pub fn execute_in_session_async(&self, session_id: SessionId, sql: &str) -> Result<ExecutionResult> {
+    pub fn execute_in_session_async(
+        &self,
+        session_id: SessionId,
+        sql: &str,
+    ) -> Result<ExecutionResult> {
         let _async = mitrdb_exec::ForceAsyncCommit::new();
         self.execute_in_session(session_id, sql)
     }

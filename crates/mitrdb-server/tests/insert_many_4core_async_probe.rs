@@ -43,6 +43,8 @@ fn probe_many_4core_async() {
             .insert(&[("id", val(9000000 + i)), ("g", val(0)), ("name", val("w"))])
             .unwrap();
     }
+    let prof0 = mitrdb_observe::profile_snapshot();
+    let m0 = server.metrics_snapshot();
     let start = Instant::now();
     let mut handles = Vec::new();
     let nthreads: usize = std::env::var("MITRDB_THREADS")
@@ -85,5 +87,37 @@ fn probe_many_4core_async() {
         pct(&all, 0.90),
         pct(&all, 0.99)
     );
+    let prof1 = mitrdb_observe::profile_snapshot();
+    let m1 = server.metrics_snapshot();
+    let delta = prof1.delta_since(prof0);
+    println!(
+        "METRICS txn_mutex_wait_ms={:.1} wal_flush_lock_wait_ms={:.1} wal_sync_ms={:.1} btree_root_wait_ms={:.1} wal_appends={} txns_committed={}",
+        (m1.txn_mutex_wait_total_ns - m0.txn_mutex_wait_total_ns) as f64 / 1e6,
+        (m1.wal_flush_lock_wait_total_ns - m0.wal_flush_lock_wait_total_ns) as f64 / 1e6,
+        (m1.wal_sync_total_ns - m0.wal_sync_total_ns) as f64 / 1e6,
+        (m1.btree_root_wait_total_ns - m0.btree_root_wait_total_ns) as f64 / 1e6,
+        m1.wal_appends - m0.wal_appends,
+        m1.txns_committed - m0.txns_committed
+    );
+    for (idx, name) in [
+        (5, "WalAppend"),
+        (6, "WalFlush"),
+        (7, "LockAcquire"),
+        (9, "TxnMutexWait"),
+        (10, "BtreeMutation"),
+        (12, "BtreeTraversal"),
+        (16, "BufferPoolFetch"),
+        (22, "LockMutexWait"),
+        (24, "LockBookkeeping"),
+    ] {
+        let d = delta.phases[idx];
+        println!(
+            "PROFILE {} count={} total_ms={:.1} max_ms={:.3}",
+            name,
+            d.count,
+            d.total_ns as f64 / 1e6,
+            d.max_ns as f64 / 1e6
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

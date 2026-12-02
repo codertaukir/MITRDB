@@ -22,7 +22,10 @@ fn probe_single_row_4core() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5000);
-    let threads: usize = std::env::var("MITRDB_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let threads: usize = std::env::var("MITRDB_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
     let base = std::env::var("MITRDB_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
