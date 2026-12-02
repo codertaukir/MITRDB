@@ -3413,25 +3413,36 @@ impl Executor {
             kvs.push((all_pks[i].clone(), row_bytes));
         }
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
-        match txn_mgr.put_batch_pre_locked(txn_id, &tree, &kvs) {
-            Ok(n) if n == kvs.len() => {}
-            Ok(_) => {
+        for w in kvs.windows(2) {
+            if w[0].0 == w[1].0 {
                 txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
                 return Err(Error::WriteConflict(format!(
                     "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
                     schema.name
                 )));
             }
-            Err(Error::WriteConflict(_)) => {
-                txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
-                return Err(Error::WriteConflict(format!(
-                    "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
-                    schema.name
-                )));
-            }
-            Err(e) => {
-                txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
-                return Err(e);
+        }
+        for chunk in kvs.chunks(64) {
+            match txn_mgr.put_batch_pre_locked(txn_id, &tree, chunk) {
+                Ok(n) if n == chunk.len() => {}
+                Ok(_) => {
+                    txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
+                    return Err(Error::WriteConflict(format!(
+                        "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
+                        schema.name
+                    )));
+                }
+                Err(Error::WriteConflict(_)) => {
+                    txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
+                    return Err(Error::WriteConflict(format!(
+                        "Duplicate primary key violates PRIMARY KEY constraint on table '{}'",
+                        schema.name
+                    )));
+                }
+                Err(e) => {
+                    txn_mgr.rollback_to_mark(txn_id, batch_mark)?;
+                    return Err(e);
+                }
             }
         }
         Ok(ExecutionResult::Affected(rows.len()))
