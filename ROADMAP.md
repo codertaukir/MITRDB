@@ -384,4 +384,5 @@ Next (tomorrow): soak_test.sh long run + SIGKILL + power-loss drill + WAL replay
 - [x] Exec `InsertMany` per-row restore: `kvs` sort + batch all-shard lock dropped, `relieve_wal_pressure` per-64 restored (both paths). `rollback_to_mark` unchanged. No data loss.
 - [x] Test `axum_concurrency_stress`: 481 vs 480 flush flaky - assertion `flushes <= commits + workers`, rerun x3 PASS, full workspace green.
 - [x] WAL A/B: ON 192k/164k/187k vs OFF 172k/185k - WAL not bottleneck, keep relieve ON. Earlier 97k was machine load.
+- [x] Soak: 60s 20 rounds + 300s 98 rounds PASS, RSS 41MB, growth 0MB.
 - [x] Perf: Batch 130k, Sep 173k, Fast-users 91k, Single-row Sync 4794, Async 70961, Raw batch 88k, Update 2000 ops = 500 syncs, Delete 2000 ops = 2000 syncs.
