@@ -60,6 +60,8 @@ pub struct TcpServerConfig {
     pub tokio_worker_threads: Option<usize>,
     /// Tokio max blocking threads. None = Tokio default (512).
     pub tokio_max_blocking_threads: Option<usize>,
+    /// Max concurrent DB tasks on Tokio path. None = available_parallelism.
+    pub db_max_concurrent: Option<usize>,
 }
 
 impl std::fmt::Debug for TcpServerConfig {
@@ -85,6 +87,7 @@ impl std::fmt::Debug for TcpServerConfig {
                 "tokio_max_blocking_threads",
                 &self.tokio_max_blocking_threads,
             )
+            .field("db_max_concurrent", &self.db_max_concurrent)
             .finish()
     }
 }
@@ -106,6 +109,7 @@ impl Default for TcpServerConfig {
             tls_key_path: None,
             tokio_worker_threads: None,
             tokio_max_blocking_threads: None,
+            db_max_concurrent: None,
         }
     }
 }

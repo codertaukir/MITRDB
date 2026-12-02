@@ -96,6 +96,15 @@ async fn run_tokio_server(
         _ => None,
     };
     let sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let db_workers = config
+        .db_max_concurrent
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .max(1);
+    let db_sem = Arc::new(Semaphore::new(db_workers));
     let auth_map: TokioAuthMap = Arc::new(Mutex::new(HashMap::new()));
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -125,14 +134,15 @@ async fn run_tokio_server(
         let sd = shutdown.clone();
         let am = auth_map.clone();
         let acc = acceptor.clone();
+        let dbs = db_sem.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(a) = acc {
                 if let Ok(tls) = a.accept(stream).await {
-                    serve_conn(tls, peer, srv, cfg, sd, am).await;
+                    serve_conn(tls, peer, srv, cfg, sd, am, dbs).await;
                 }
             } else {
-                serve_conn(stream, peer, srv, cfg, sd, am).await;
+                serve_conn(stream, peer, srv, cfg, sd, am, dbs).await;
             }
         });
     }
@@ -146,6 +156,7 @@ async fn serve_conn<S>(
     config: TcpServerConfig,
     _shutdown: Arc<AtomicBool>,
     auth_map: TokioAuthMap,
+    db_sem: Arc<Semaphore>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -269,6 +280,18 @@ async fn serve_conn<S>(
             } else {
                 (false, req_str.clone())
             };
+        let db_permit = match db_sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("DB_OVERLOADED", "db semaphore closed").into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+        };
         let srv2 = server.clone();
         let resp = tokio::task::spawn_blocking(move || {
             if is_async {
@@ -285,6 +308,7 @@ async fn serve_conn<S>(
         })
         .await
         .unwrap_or_else(|_| error_json("SQL_ERROR", "spawn_blocking failed"));
+        drop(db_permit);
         let _ = write_frame_tokio(&mut stream, &resp.into_bytes(), config.max_frame_bytes).await;
     }
     let _ = server.close_session(session_id);
