@@ -399,7 +399,7 @@ impl Write for ClientStream {
     }
 }
 
-fn load_tls_config(
+pub(crate) fn load_tls_config(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<Arc<RustlsServerConfig>> {
@@ -896,7 +896,7 @@ fn clear_auth_failures(state: &AuthFailureMap, ip: IpAddr) {
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let mut diff = left.len() ^ right.len();
     let max_len = left.len().max(right.len());
     for index in 0..max_len {
@@ -1055,7 +1055,7 @@ fn write_response<S: Write>(
     )
 }
 
-fn success_json(result: &ExecutionResult) -> String {
+pub(crate) fn success_json(result: &ExecutionResult) -> String {
     let encoded = match result {
         ExecutionResult::Ok => r#"{"type":"ok"}"#.to_string(),
         ExecutionResult::Affected(count) => format!(r#"{{"type":"affected","count":{count}}}"#),
@@ -1084,7 +1084,7 @@ fn success_json(result: &ExecutionResult) -> String {
     format!(r#"{{"status":"ok","result":{encoded}}}"#)
 }
 
-fn error_json(code: &str, message: &str) -> String {
+pub(crate) fn error_json(code: &str, message: &str) -> String {
     format!(
         r#"{{"status":"error","error":{{"code":{},"message":{}}}}}"#,
         json_string(code),
