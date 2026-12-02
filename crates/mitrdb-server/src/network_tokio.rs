@@ -42,8 +42,18 @@ pub fn spawn_tokio_tcp_server(
     let shutdown2 = shutdown.clone();
     let (tx, rx) = std::sync::mpsc::channel::<io::Result<SocketAddr>>();
     let th = thread::spawn(move || {
+        let workers = config
+            .tokio_worker_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .max(1);
+        let max_blocking = config.tokio_max_blocking_threads.unwrap_or(512).max(1);
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
+            .max_blocking_threads(max_blocking)
             .enable_all()
             .build()
         {

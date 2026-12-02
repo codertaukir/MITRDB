@@ -56,6 +56,10 @@ pub struct TcpServerConfig {
     pub tls_cert_path: Option<PathBuf>,
     /// PEM-encoded unencrypted PKCS#8/RSA/EC private key. Protect this file.
     pub tls_key_path: Option<PathBuf>,
+    /// Tokio worker threads. None = available_parallelism.
+    pub tokio_worker_threads: Option<usize>,
+    /// Tokio max blocking threads. None = Tokio default (512).
+    pub tokio_max_blocking_threads: Option<usize>,
 }
 
 impl std::fmt::Debug for TcpServerConfig {
@@ -76,6 +80,11 @@ impl std::fmt::Debug for TcpServerConfig {
             )
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
+            .field("tokio_worker_threads", &self.tokio_worker_threads)
+            .field(
+                "tokio_max_blocking_threads",
+                &self.tokio_max_blocking_threads,
+            )
             .finish()
     }
 }
@@ -95,6 +104,8 @@ impl Default for TcpServerConfig {
             auth_token: None,
             tls_cert_path: None,
             tls_key_path: None,
+            tokio_worker_threads: None,
+            tokio_max_blocking_threads: None,
         }
     }
 }
