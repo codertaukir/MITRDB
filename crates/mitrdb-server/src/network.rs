@@ -60,7 +60,7 @@ pub struct TcpServerConfig {
     pub tokio_worker_threads: Option<usize>,
     /// Tokio max blocking threads. None = Tokio default (512).
     pub tokio_max_blocking_threads: Option<usize>,
-    /// Max concurrent DB tasks on Tokio path. None = available_parallelism * 4 (hide WAL fsync wait).
+    /// Max concurrent DB tasks on Tokio path. None = available_parallelism * 16 (no wait for normal load, still bounded).
     pub db_max_concurrent: Option<usize>,
 }
 

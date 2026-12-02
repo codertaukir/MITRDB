@@ -102,7 +102,7 @@ async fn run_tokio_server(
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                * 4
+                * 16
         })
         .max(1);
     let db_sem = Arc::new(Semaphore::new(db_workers));
