@@ -376,9 +376,17 @@ Aage fast karne ke liye: batch B-tree leaf-latch (1 leaf lock me 100 rows), WAL 
 
 Durability: normal messages Async, payment/important Sync. Async = background sync 10ms, power-crash loss max 10ms, process-crash 0 loss. Sync = 0 loss, path unchanged.
 API: `ForceAsyncCommit`, `insert_async`, `execute_sql_async`, `insert_many` / `insert_many_async`, `commit_async`, `commit_or_abort_async`.
-InsertMany: exec builds sorted `kvs`, per-row leaf-latch fast-path. `relieve_wal_pressure` per-64 removed, batch-500 commit flushes WAL.
+InsertMany: exec builds sorted `kvs`, per-row leaf-latch fast-path. `relieve_wal_pressure` per-64 removed, batch-500 commit flushes WAL. [SUPERSEDED by 2026-12-02 evening below - kvs sort dropped, relieve per-64 restored, see da7fdf8]
 Batch B-tree: `insert_batch_logged` (cc6fd13) + `put_batch_pre_locked` (a2ed872) kept for future leaf-latch batch. Root write-lock + hint invalidation hurt 4-thread, so exec stays per-row. Batch loop cut BtreeMutation 75877 -> 1568, WalAppend 85k -> 14k, but rows/sec did not improve due to contention, so reverted.
-Perf (4-core, release, InsertMany Async batch-500, 80k rows): 75k-126k rows/sec run-to-run variance, median ~100k. Single-row Async 42,624 vs Sync 4,158. Do not quote one number as final, soak after.
+Perf (4-core, release, InsertMany Async batch-500, 80k rows): 75k-126k rows/sec run-to-run variance, median ~100k. Single-row Async 42,624 vs Sync 4,158. Do not quote one number as final, soak after. [SUPERSEDED by 2026-12-02 evening below - 130k-192k range]
 Axum/Tokio: DB core sync/blocking, Axum handlers use `spawn_blocking`, do not mix Tokio loop with WAL fsync.
 Clippy: workspace clean (4d3feb9).
 Next: soak + data-safety (crash-replay, checksum, duplicate/rollback) - see docs/PILOT.md.
+
+
+## 2026-12-02 (evening) - InsertMany per-row restore + WAL A/B + flaky fix (da7fdf8)
+
+Exec: `InsertMany` per-row path restored, `kvs` sort + batch all-shard lock dropped. `relieve_wal_pressure` per-64 restored on both paths (indexed `exec_insert` loop + `exec_insert_many_no_index`). `rollback_to_mark` unchanged, no data loss, atomicity preserved. Batch B-tree fns `insert_batch_logged` / `put_batch_pre_locked` kept but unused.
+Test: `axum_concurrency_stress` flaky 481 flushes for 480 commits - `relieve` / `close_session` / background fsync can add 1 extra flush outside commits. Assertion now allows `+workers` slack, gross over-flush still fails. Rerun x3 PASS, full workspace green.
+WAL A/B (same machine, idle): relieve ON 192k / 164k / 187k vs OFF 172k / 185k - same range, WAL NOT bottleneck. Keep relieve ON for WAL pressure safety. Earlier 97k was machine load / throttling, not code.
+Perf (4-core, release, 2026-12-02 evening, idle machine): Batch 130k, Sep-table 173k, Fast-users 91k (32 users batch-100, 320k rows, errs 0), Single-row Sync 4794/sec avg 209us (1 row = 1 fsync, durability cost), Single-row Async 70961/sec avg 14us (group-commit coalesce), Raw batch 88k rows/sec, Raw auto 432us. Update: 2000 ops = 500 syncs (4x coalesce). Delete: 2000 ops = 2000 syncs, 30ms total. Quote range 130k-192k, not one number.

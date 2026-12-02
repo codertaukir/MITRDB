@@ -95,5 +95,5 @@ All results are observations from a small number of runs, not guarantees. Every 
 ## 2026-12-01 (evening) - Confirmed Limits
 - WAL Async: power-crash may lose up to 10ms of Async commits. Sync commits never lost. Process-crash loses 0 for Async.
 - Batch B-tree: `insert_batch_logged` is best-effort, stops on full leaf / dup. Root write-lock + hint invalidation hurts 4-thread, so concurrent path uses per-row fast-path.
-- Perf variance: 4-core InsertMany Async 75k-126k rows/sec run-to-run. Quote range + median, not one run.
-- `relieve_wal_pressure` per-64 removed. Batch-500 commit flushes WAL, pending ~50KB per batch.
+- Perf variance: 4-core InsertMany Async 130k-192k rows/sec run-to-run (2026-12-02 evening, idle machine). Quote range, not one run. Machine load / throttling changes absolutes.
+- `relieve_wal_pressure` per-64 restored (da7fdf8, both indexed + no-index paths). Batch-500 commit flushes WAL. WAL A/B: ON vs OFF same range, WAL not bottleneck.

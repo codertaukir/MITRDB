@@ -30,4 +30,4 @@ Use this when someone asks what MITRDB can / cannot do. All numbers are verified
 ## WAL Async
 Async: normal messages, max 10ms power-crash loss. Sync: payment/important, 0 loss.
 ## InsertMany
-`insert_many_async` batch-500, sorted kvs, per-row fast-path. Duplicate PK = whole batch rollback.
+`insert_many_async` batch-500, per-row path, no `kvs` sort, `relieve_wal_pressure` per-64 restored (da7fdf8). Duplicate PK = whole batch rollback.

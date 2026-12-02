@@ -132,6 +132,6 @@ let blob_ref = db.finish_blob_write(w)?;
 Detail: [README](../README.md) · [ORM](ORM.md) · [Limits](LIMITATIONS.md) · [Roadmap](../ROADMAP.md)
 
 ## 13. InsertMany Async - batch-500
-Use `insert_many_async` for normal messages, `insert_many` (Sync) for payment/important. Exec sorts keys for leaf locality, per-row fast-path.
+Use `insert_many_async` for normal messages, `insert_many` (Sync) for payment/important. Exec per-row path, no `kvs` sort, no batch all-shard lock, `relieve_wal_pressure` per-64 restored (da7fdf8).
 Axum: wrap DB call in `spawn_blocking`, never call sync DB core on Tokio loop.
 Durability: Async max 10ms power-crash loss, Sync 0 loss.
