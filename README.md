@@ -359,6 +359,11 @@ Perf: `perf_bench` 100k rows, `InsertMany` batch - 80k rows/s on `/tmp` (tmpfs),
 Vacuum: 100k insert + 50k delete + vacuum - vacuum helps scan (53ms vs 230ms) but not insert. Re-insert after delete is 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL, not vacuum.
 UUID: `UUID` type done, 13 tests PASS, no perf regression on `INT` path (stash test: 51k with UUID, 51k without UUID).
 
+## 2026-12-02 - Network Fast Users Secured (TLS + AUTH)
+TCP `ASYNC <SQL>` prefix: normal message Async, default Sync (payment). `execute_in_session_async` + thread-local `ForceAsyncCommit`. Probe `fast_users_secured_probe` (TLS + AUTH ON).
+1-row/frame: 16 user 7261 rows/s p50 1.42ms, 64 user 6530-8339 rows/s, 128 user 8421 rows/s p99 96-190ms - throughput flat, bottleneck per-frame + contention, sirf Async nahi.
+Batch-100/frame: 64 user 59680 rows/s, 0.96ms/row, 0 error - batching hi asli fix hai. Tokio network-only aage, multi-node hold pe hai.
+
 ## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
 
 Durability: normal messages Async, payment/important Sync. Async = background sync 10ms, power-crash loss max 10ms, process-crash 0 loss. Sync = 0 loss, path unchanged.
