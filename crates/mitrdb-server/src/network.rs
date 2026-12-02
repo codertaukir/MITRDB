@@ -814,9 +814,22 @@ fn serve_stream<S: Read + Write>(
             continue;
         }
 
-        let response = match server.execute_in_session(session_id, request) {
-            Ok(result) => success_json(&result),
-            Err(err) => error_json("SQL_ERROR", &err.to_string()),
+        let prefix = request.get(..6).unwrap_or("");
+        let (is_async, sql) = if prefix.eq_ignore_ascii_case("ASYNC ") {
+            (true, request[6..].trim_start())
+        } else {
+            (false, request)
+        };
+        let response = if is_async {
+            match server.execute_in_session_async(session_id, sql) {
+                Ok(result) => success_json(&result),
+                Err(err) => error_json("SQL_ERROR", &err.to_string()),
+            }
+        } else {
+            match server.execute_in_session(session_id, request) {
+                Ok(result) => success_json(&result),
+                Err(err) => error_json("SQL_ERROR", &err.to_string()),
+            }
         };
         write_response(stream, response, config.max_frame_bytes)?;
     };
