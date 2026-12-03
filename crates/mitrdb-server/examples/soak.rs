@@ -63,6 +63,24 @@ fn main() {
     if mode == "run" {
         let secs: u64 = a[3].parse().unwrap();
         let end = Instant::now() + Duration::from_secs(secs);
+        // Vacuum thread: har VACUUM_SECS (default 60s) pe MVCC purani versions saaf, warna 572MB jama hota hai
+        {
+            let s_vac = s.clone();
+            let vac_secs: u64 = std::env::var("VACUUM_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            std::thread::spawn(move || {
+                while Instant::now() < end {
+                    let r = s_vac.vacuum();
+                    eprintln!("[soak-vacuum] {:?}", r);
+                    if Instant::now() >= end {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(vac_secs));
+                }
+            });
+        }
         let mut hs = vec![];
         for t in 0..4i64 {
             let (s, dir) = (s.clone(), dir.clone());
