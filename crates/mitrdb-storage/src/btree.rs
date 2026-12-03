@@ -718,39 +718,63 @@ impl BPlusTree {
                 {
                     let needs_fpi =
                         cur_ptype != PAGE_TYPE_BTREE_LEAF || wal.needs_full_page_image(cur_lsn);
-                    let (wal_start, wal_end) = if needs_fpi {
-                        (0usize, max_body)
-                    } else {
-                        (estart, old_payload_len.max(new_payload_len))
-                    };
-                    let undo = buf[wal_start..wal_end].to_vec();
-                    let mut redo = undo.clone();
-                    let rel_estart = estart - wal_start;
-                    let rel_eend = eend - wal_start;
-                    let rel_old_end = old_payload_len - wal_start;
-                    redo.copy_within(rel_eend..rel_old_end, rel_estart + new_entry_len);
-                    redo[rel_estart..rel_estart + 2]
-                        .copy_from_slice(&(key.len() as u16).to_le_bytes());
-                    redo[rel_estart + 2..rel_estart + 4]
-                        .copy_from_slice(&(value.len() as u16).to_le_bytes());
-                    redo[rel_estart + 4..rel_estart + 4 + key.len()].copy_from_slice(key);
-                    redo[rel_estart + 4 + key.len()..rel_estart + new_entry_len]
-                        .copy_from_slice(value);
-                    if new_payload_len < old_payload_len {
-                        redo[(new_payload_len - wal_start)..rel_old_end].fill(0);
-                    }
-
-                    let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
-                    match wal.append_record(LogRecord::new_update(
-                        0, txn_id, *prev_lsn, pid, offset, redo, undo,
-                    )) {
-                        Ok(lsn) => {
-                            *prev_lsn = lsn;
-                            new_lsn = Some(lsn);
+                    if needs_fpi {
+                        let (wal_start, wal_end) = (0usize, max_body);
+                        let undo = buf[wal_start..wal_end].to_vec();
+                        let mut redo = undo.clone();
+                        let rel_estart = estart - wal_start;
+                        let rel_eend = eend - wal_start;
+                        let rel_old_end = old_payload_len - wal_start;
+                        redo.copy_within(rel_eend..rel_old_end, rel_estart + new_entry_len);
+                        redo[rel_estart..rel_estart + 2]
+                            .copy_from_slice(&(key.len() as u16).to_le_bytes());
+                        redo[rel_estart + 2..rel_estart + 4]
+                            .copy_from_slice(&(value.len() as u16).to_le_bytes());
+                        redo[rel_estart + 4..rel_estart + 4 + key.len()].copy_from_slice(key);
+                        redo[rel_estart + 4 + key.len()..rel_estart + new_entry_len]
+                            .copy_from_slice(value);
+                        if new_payload_len < old_payload_len {
+                            redo[(new_payload_len - wal_start)..rel_old_end].fill(0);
                         }
-                        Err(e) => {
-                            wal_err = Some(e);
-                            return Ok(());
+                        let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
+                        match wal.append_record(LogRecord::new_update(
+                            0, txn_id, *prev_lsn, pid, offset, redo, undo,
+                        )) {
+                            Ok(lsn) => {
+                                *prev_lsn = lsn;
+                                new_lsn = Some(lsn);
+                            }
+                            Err(e) => {
+                                wal_err = Some(e);
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        let mut new_payload = Vec::with_capacity(new_payload_len);
+                        new_payload.extend_from_slice(&buf[..estart]);
+                        new_payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                        new_payload.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                        new_payload.extend_from_slice(key);
+                        new_payload.extend_from_slice(value);
+                        new_payload.extend_from_slice(&buf[eend..old_payload_len]);
+                        debug_assert_eq!(new_payload.len(), new_payload_len);
+                        let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
+                        for (start, end) in ranges {
+                            let redo = Self::padded_slice(&new_payload, start, end);
+                            let undo = Self::padded_slice(&buf[..old_payload_len], start, end);
+                            let offset = (PAGE_HEADER_SIZE + start) as u16;
+                            match wal.append_record(LogRecord::new_update(
+                                0, txn_id, *prev_lsn, pid, offset, redo, undo,
+                            )) {
+                                Ok(lsn) => {
+                                    *prev_lsn = lsn;
+                                    new_lsn = Some(lsn);
+                                }
+                                Err(e) => {
+                                    wal_err = Some(e);
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -787,47 +811,76 @@ impl BPlusTree {
                 let needs_fpi =
                     cur_ptype != PAGE_TYPE_BTREE_LEAF || wal.needs_full_page_image(cur_lsn);
                 if needs_fpi || new_payload_len <= 1024 {
-                    let (wal_start, wal_end) = if needs_fpi {
-                        (0usize, max_body)
-                    } else {
-                        (16usize, new_payload_len)
-                    };
-                    let (mut undo, mut redo) = LEAF_WAL_SCRATCH.with(|s| {
-                        let mut s = s.borrow_mut();
-                        (std::mem::take(&mut s.b0), std::mem::take(&mut s.b1))
-                    });
-                    undo.clear();
-                    undo.extend_from_slice(&buf[wal_start..wal_end]);
-                    redo.clear();
-                    redo.extend_from_slice(&undo);
-                    let rel_cnt = 16 - wal_start;
-                    redo[rel_cnt..rel_cnt + 2].copy_from_slice(&(new_key_cnt as u16).to_le_bytes());
-                    let rel_ipos = ipos - wal_start;
-                    let rel_old_end = old_payload_len - wal_start;
-                    redo.copy_within(rel_ipos..rel_old_end, rel_ipos + new_entry_len);
-                    redo[rel_ipos..rel_ipos + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-                    redo[rel_ipos + 2..rel_ipos + 4]
-                        .copy_from_slice(&(value.len() as u16).to_le_bytes());
-                    redo[rel_ipos + 4..rel_ipos + 4 + key.len()].copy_from_slice(key);
-                    redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len].copy_from_slice(value);
-
-                    let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
-                    let mut rec =
-                        LogRecord::new_update(0, txn_id, *prev_lsn, pid, offset, redo, undo);
-                    let app_res = wal.append_record_ref(&mut rec);
-                    LEAF_WAL_SCRATCH.with(|s| {
-                        let mut s = s.borrow_mut();
-                        s.b0 = std::mem::take(&mut rec.undo_data);
-                        s.b1 = std::mem::take(&mut rec.redo_data);
-                    });
-                    match app_res {
-                        Ok(lsn) => {
-                            *prev_lsn = lsn;
-                            new_lsn = Some(lsn);
+                    if needs_fpi {
+                        let (wal_start, wal_end) = (0usize, max_body);
+                        let (mut undo, mut redo) = LEAF_WAL_SCRATCH.with(|s| {
+                            let mut s = s.borrow_mut();
+                            (std::mem::take(&mut s.b0), std::mem::take(&mut s.b1))
+                        });
+                        undo.clear();
+                        undo.extend_from_slice(&buf[wal_start..wal_end]);
+                        redo.clear();
+                        redo.extend_from_slice(&undo);
+                        let rel_cnt = 16 - wal_start;
+                        redo[rel_cnt..rel_cnt + 2]
+                            .copy_from_slice(&(new_key_cnt as u16).to_le_bytes());
+                        let rel_ipos = ipos - wal_start;
+                        let rel_old_end = old_payload_len - wal_start;
+                        redo.copy_within(rel_ipos..rel_old_end, rel_ipos + new_entry_len);
+                        redo[rel_ipos..rel_ipos + 2]
+                            .copy_from_slice(&(key.len() as u16).to_le_bytes());
+                        redo[rel_ipos + 2..rel_ipos + 4]
+                            .copy_from_slice(&(value.len() as u16).to_le_bytes());
+                        redo[rel_ipos + 4..rel_ipos + 4 + key.len()].copy_from_slice(key);
+                        redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len]
+                            .copy_from_slice(value);
+                        let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
+                        let mut rec =
+                            LogRecord::new_update(0, txn_id, *prev_lsn, pid, offset, redo, undo);
+                        let app_res = wal.append_record_ref(&mut rec);
+                        LEAF_WAL_SCRATCH.with(|s| {
+                            let mut s = s.borrow_mut();
+                            s.b0 = std::mem::take(&mut rec.undo_data);
+                            s.b1 = std::mem::take(&mut rec.redo_data);
+                        });
+                        match app_res {
+                            Ok(lsn) => {
+                                *prev_lsn = lsn;
+                                new_lsn = Some(lsn);
+                            }
+                            Err(e) => {
+                                wal_err = Some(e);
+                                return Ok(());
+                            }
                         }
-                        Err(e) => {
-                            wal_err = Some(e);
-                            return Ok(());
+                    } else {
+                        let mut new_payload = Vec::with_capacity(new_payload_len);
+                        new_payload.extend_from_slice(&buf[..16]);
+                        new_payload.extend_from_slice(&(new_key_cnt as u16).to_le_bytes());
+                        new_payload.extend_from_slice(&buf[18..ipos]);
+                        new_payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                        new_payload.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                        new_payload.extend_from_slice(key);
+                        new_payload.extend_from_slice(value);
+                        new_payload.extend_from_slice(&buf[ipos..old_payload_len]);
+                        debug_assert_eq!(new_payload.len(), new_payload_len);
+                        let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
+                        for (start, end) in ranges {
+                            let redo = Self::padded_slice(&new_payload, start, end);
+                            let undo = Self::padded_slice(&buf[..old_payload_len], start, end);
+                            let offset = (PAGE_HEADER_SIZE + start) as u16;
+                            match wal.append_record(LogRecord::new_update(
+                                0, txn_id, *prev_lsn, pid, offset, redo, undo,
+                            )) {
+                                Ok(lsn) => {
+                                    *prev_lsn = lsn;
+                                    new_lsn = Some(lsn);
+                                }
+                                Err(e) => {
+                                    wal_err = Some(e);
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 } else {
