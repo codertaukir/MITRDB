@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use mitrdb_common::{Error, Lsn, PageId, Result, TxnId};
+use mitrdb_common::{Error, Lsn, PAGE_SIZE, PageId, Result, TxnId};
 use mitrdb_observe::GLOBAL_METRICS;
 
 use crate::disk::DiskManager;
@@ -49,7 +49,10 @@ impl BufferPoolManager {
         let mut frames = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             frames.push(RwLock::new(Frame {
-                page: Page::new_empty(0, 0),
+                // Free frame page is dead until overwritten, skip CRC.
+                page: Page {
+                    data: [0u8; PAGE_SIZE],
+                },
                 page_id: None,
                 pin_count: AtomicU32::new(0),
                 is_dirty: AtomicBool::new(false),

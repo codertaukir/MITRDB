@@ -48,12 +48,6 @@ fn is_async_forced() -> bool {
     FORCE_ASYNC_COMMIT.with(|c| c.get())
 }
 
-const MULTI_PK_TAG: u8 = 0xFF;
-/// Index head value whose PK list continues in overflow keys: [tag][n_overflow u16 LE][first chunk].
-const CHUNKED_PK_TAG: u8 = 0xFD;
-/// Overflow key prefix: [tag] + head_key + [chunk_no u16 BE]. Real key tags are 0..=4.
-const OVERFLOW_KEY_TAG: u8 = 0xFE;
-const IDX_CHUNK_BUDGET: usize = 2048;
 /// Bulk DELETE/UPDATE: flush the WAL arena mid-statement once it holds more than this many bytes.
 const WAL_PRESSURE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -973,189 +967,43 @@ impl Executor {
         }
     }
 
-    fn idx_overflow_key(head: &[u8], n: u16) -> Vec<u8> {
-        let mut k = Vec::with_capacity(head.len() + 3);
-        k.push(OVERFLOW_KEY_TAG);
-        k.extend_from_slice(head);
-        k.extend_from_slice(&n.to_be_bytes());
-        k
-    }
-
-    fn idx_split_chunks(key_len: usize, pks: &[Vec<u8>]) -> Vec<(usize, usize)> {
-        let budget = IDX_CHUNK_BUDGET.saturating_sub(key_len + 64).max(256);
-        let mut out = Vec::new();
-        let mut start = 0usize;
-        let mut size = 3usize;
-        for (i, pk) in pks.iter().enumerate() {
-            let add = 2 + pk.len();
-            if i > start && size + add > budget {
-                out.push((start, i));
-                start = i;
-                size = 3;
-            }
-            size += add;
-        }
-        if start < pks.len() {
-            out.push((start, pks.len()));
-        }
-        out
-    }
-
-    /// Entries (head first, then overflow chunks) for one index key.
     fn idx_encode_entries(key: &[u8], pks: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let plain = Self::encode_index_pks(pks);
-        if plain.len() + 3 <= IDX_CHUNK_BUDGET.saturating_sub(key.len() + 64).max(256) {
-            return Ok(vec![(key.to_vec(), plain)]);
-        }
-        let chunks = Self::idx_split_chunks(key.len(), pks);
-        if chunks.len() <= 1 {
-            return Ok(vec![(key.to_vec(), plain)]);
-        }
-        if chunks.len() - 1 > u16::MAX as usize {
-            return Err(Error::OutOfSpace);
-        }
-        let mut out = Vec::with_capacity(chunks.len());
-        let (s0, e0) = chunks[0];
-        let mut head = vec![CHUNKED_PK_TAG];
-        head.extend_from_slice(&((chunks.len() - 1) as u16).to_le_bytes());
-        head.extend_from_slice(&Self::encode_index_pks(&pks[s0..e0]));
-        out.push((key.to_vec(), head));
-        for (i, &(s, e)) in chunks.iter().enumerate().skip(1) {
-            out.push((
-                Self::idx_overflow_key(key, i as u16),
-                Self::encode_index_pks(&pks[s..e]),
-            ));
+        let mut out = Vec::new();
+        for pk in pks {
+            let mut full = key.to_owned();
+            full.extend_from_slice(pk);
+            out.push((full, Vec::new()));
         }
         Ok(out)
     }
 
-    /// Decodes a head value (plain, multi, or chunked). `raw` collects the stored
-    /// values (head first, then overflow chunks) when the caller wants to rewrite.
-    fn idx_decode_entry(
-        txn_mgr: &TxnManager,
-        txn_id: TxnId,
-        tree: &Arc<mitrdb_txn::BPlusTree>,
-        key: &[u8],
-        head: &[u8],
-        mut raw: Option<&mut Vec<Vec<u8>>>,
-    ) -> Result<Vec<Vec<u8>>> {
-        if head.first() != Some(&CHUNKED_PK_TAG) {
-            return Self::decode_index_pks(head);
-        }
-        if head.len() < 3 {
-            return Err(Error::PageCorrupted(
-                "Truncated chunked index entry".to_string(),
-            ));
-        }
-        let n = u16::from_le_bytes([head[1], head[2]]);
-        let mut pks = Self::decode_index_pks(&head[3..])?;
-        if let Some(r) = raw.as_deref_mut() {
-            r.push(head.to_vec());
-        }
-        for i in 1..=n {
-            let okey = Self::idx_overflow_key(key, i);
-            let v = txn_mgr
-                .get(txn_id, tree, &okey)?
-                .ok_or_else(|| Error::PageCorrupted("Missing index overflow chunk".to_string()))?;
-            pks.extend(Self::decode_index_pks(&v)?);
-            if let Some(r) = raw.as_deref_mut() {
-                r.push(v);
-            }
-        }
-        Ok(pks)
-    }
-
-    /// (all PKs, stored raw values) for an index key; both empty if the key is absent.
     fn idx_read_all(
         txn_mgr: &TxnManager,
         txn_id: TxnId,
         tree: &Arc<mitrdb_txn::BPlusTree>,
-        key: &[u8],
+        key: &Vec<u8>,
     ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        let range = Self::idx_prefix_range(key.as_slice());
+        let mut pks = Vec::new();
         let mut raw = Vec::new();
-        match txn_mgr.get(txn_id, tree, key)? {
-            None => Ok((Vec::new(), raw)),
-            Some(head) => {
-                let pks =
-                    Self::idx_decode_entry(txn_mgr, txn_id, tree, key, &head, Some(&mut raw))?;
-                Ok((pks, raw))
+        for (full, _) in txn_mgr.range_scan(txn_id, tree, &range)? {
+            if full.len() <= key.len() {
+                continue;
             }
+            if !full.starts_with(key.as_slice()) {
+                continue;
+            }
+            let pk = full.get(key.len()..).unwrap().to_vec();
+            pks.push(pk);
+            raw.push(full);
         }
+        Ok((pks, raw))
     }
 
-    /// Writes only the chunks that changed; removes leftover overflow chunks.
-    /// Empty `pks` deletes the whole entry.
-    fn idx_write_all(
-        txn_mgr: &TxnManager,
-        txn_id: TxnId,
-        tree: &Arc<mitrdb_txn::BPlusTree>,
-        key: &[u8],
-        pks: &[Vec<u8>],
-        old_raw: &[Vec<u8>],
-    ) -> Result<()> {
-        let new_len = if pks.is_empty() {
-            let _ = txn_mgr.delete(txn_id, tree, key)?;
-            1
-        } else {
-            let entries = Self::idx_encode_entries(key, pks)?;
-            for (i, (k, v)) in entries.iter().enumerate() {
-                if old_raw.get(i) != Some(v) {
-                    txn_mgr.put(txn_id, tree, k, v)?;
-                }
-            }
-            entries.len()
-        };
-        for i in new_len..old_raw.len() {
-            let _ = txn_mgr.delete(txn_id, tree, &Self::idx_overflow_key(key, i as u16))?;
-        }
-        Ok(())
-    }
-
-    fn encode_index_pks(pks: &[Vec<u8>]) -> Vec<u8> {
-        if pks.len() == 1 {
-            return pks[0].clone();
-        }
-        let mut out = vec![MULTI_PK_TAG];
-        out.extend_from_slice(&(pks.len() as u16).to_le_bytes());
-        for pk in pks {
-            out.extend_from_slice(&(pk.len() as u16).to_le_bytes());
-            out.extend_from_slice(pk);
-        }
-        out
-    }
-
-    fn decode_index_pks(buf: &[u8]) -> Result<Vec<Vec<u8>>> {
-        if buf.is_empty() {
-            return Ok(Vec::new());
-        }
-        if buf[0] != MULTI_PK_TAG {
-            return Ok(vec![buf.to_vec()]);
-        }
-        if buf.len() < 3 {
-            return Err(Error::PageCorrupted(
-                "Truncated multi-PK index entry".to_string(),
-            ));
-        }
-        let count = u16::from_le_bytes(buf[1..3].try_into().unwrap()) as usize;
-        let mut pos = 3;
-        let mut pks = Vec::with_capacity(count);
-        for _ in 0..count {
-            if pos + 2 > buf.len() {
-                return Err(Error::PageCorrupted(
-                    "Truncated PK length in index entry".to_string(),
-                ));
-            }
-            let len = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
-            pos += 2;
-            if pos + len > buf.len() {
-                return Err(Error::PageCorrupted(
-                    "Truncated PK bytes in index entry".to_string(),
-                ));
-            }
-            pks.push(buf[pos..pos + len].to_vec());
-            pos += len;
-        }
-        Ok(pks)
+    fn idx_pk_from_full_key(full_key: &Vec<u8>, ncols: usize) -> Option<Vec<u8>> {
+        let prefix_len = Self::idx_split_key(full_key.as_slice(), ncols)?;
+        let pk = full_key.get(prefix_len..)?.to_vec();
+        Some(pk)
     }
 
     pub fn execute_plan_with_isolation(
@@ -1785,7 +1633,7 @@ impl Executor {
                                 txn_mgr,
                             )?;
                             let pk_bytes = tuple[pk_idx].to_key_bytes();
-                            let idx_key = tuple[target_col_pos].to_key_bytes();
+                            let idx_key = tuple.get(target_col_pos).unwrap().to_index_part_bytes();
                             let pks = key_map.entry(idx_key).or_default();
                             if unique
                                 && !matches!(tuple[target_col_pos], Value::Null)
@@ -3200,21 +3048,61 @@ impl Executor {
             .collect()
     }
 
-    /// Index key: single column = plain key bytes (unchanged); composite = length-prefixed parts.
+    /// Index prefix: encode_part(col)... — order-preserving, prefix-free. Full key = prefix + PK raw.
     fn ikey(cols: &[usize], t: &[Value]) -> Vec<u8> {
-        if cols.len() == 1 {
-            return t[cols[0]].to_key_bytes();
-        }
         let mut o = Vec::new();
         for &i in cols {
-            let k = t[i].to_key_bytes();
-            o.extend_from_slice(&(k.len() as u32).to_be_bytes());
-            o.extend_from_slice(&k);
+            o.extend_from_slice(&t[i].to_index_part_bytes());
         }
         o
     }
-
-    /// Partial index: None = full index (always in), Some = only when WHERE col IS [NOT] NULL holds.
+    fn ikey_full(cols: &[usize], t: &[Value], schema: &TableSchema) -> Vec<u8> {
+        let mut o = Self::ikey(cols, t);
+        let pk_idx = Self::primary_key_index(schema);
+        o.extend_from_slice(&t[pk_idx].to_key_bytes());
+        o
+    }
+    fn idx_prefix_range(prefix: &[u8]) -> KeyRange {
+        match Value::index_prefix_succ(prefix) {
+            Some(s) => KeyRange::new(KeyBound::Included(prefix.to_vec()), KeyBound::Excluded(s)),
+            None => KeyRange::from_inclusive(prefix.to_vec()),
+        }
+    }
+    fn idx_split_key(key: &[u8], ncols: usize) -> Option<usize> {
+        let mut pos = 0usize;
+        for _ in 0..ncols {
+            if pos >= key.len() {
+                return None;
+            }
+            match key[pos] {
+                0 => pos += 1,
+                1 => pos += 1 + 8,
+                3 => pos += 1 + 1,
+                5 => pos += 1 + 8,
+                7 => pos += 1 + 16,
+                6 => pos += 1 + 8 + 8 + 4,
+                2 | 4 => {
+                    pos += 1;
+                    loop {
+                        if pos + 1 >= key.len() {
+                            return None;
+                        }
+                        if key[pos] == 0 && key[pos + 1] == 0 {
+                            pos += 2;
+                            break;
+                        }
+                        if key[pos] == 0 && key[pos + 1] == 0xFF {
+                            pos += 2;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(pos)
+    }
     fn predicate_matches(
         schema: &TableSchema,
         values: &[Value],
@@ -3334,6 +3222,7 @@ impl Executor {
                 "DO UPDATE cannot change PRIMARY KEY in D1".to_string(),
             ));
         }
+        let empty_upsert: Vec<u8> = Vec::new();
         for (idx_meta, idx_tree, _) in &idx_writes {
             let cols = Self::idx_cols(schema, &idx_meta.column_name).unwrap_or_default();
             if cols.is_empty() {
@@ -3344,7 +3233,11 @@ impl Executor {
             if old_key == new_key {
                 continue;
             }
-            if idx_meta.unique && !cols.iter().any(|&i| matches!(new_values[i], Value::Null)) {
+            if idx_meta.unique
+                && !cols
+                    .iter()
+                    .any(|&i| matches!(new_values.get(i), Some(&Value::Null)))
+            {
                 let (pks, _) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_key)?;
                 if pks.iter().any(|p| p != &existing_pk) {
                     return Err(Error::WriteConflict(format!(
@@ -3353,17 +3246,12 @@ impl Executor {
                     )));
                 }
             }
-            let (mut old_pks, old_raw_idx) =
-                Self::idx_read_all(txn_mgr, txn_id, idx_tree, &old_key)?;
-            old_pks.retain(|p| p != &existing_pk);
-            Self::idx_write_all(txn_mgr, txn_id, idx_tree, &old_key, &old_pks, &old_raw_idx)?;
-            let (mut new_pks, new_raw_idx) =
-                Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_key)?;
-            if !new_pks.contains(&existing_pk) {
-                new_pks.push(existing_pk.clone());
-                new_pks.sort();
-            }
-            Self::idx_write_all(txn_mgr, txn_id, idx_tree, &new_key, &new_pks, &new_raw_idx)?;
+            let mut old_full = old_key.clone();
+            old_full.extend_from_slice(&existing_pk);
+            let _ = txn_mgr.delete(txn_id, idx_tree, &old_full)?;
+            let mut new_full = new_key.clone();
+            new_full.extend_from_slice(&existing_pk);
+            txn_mgr.put(txn_id, idx_tree, &new_full, &empty_upsert)?;
         }
         let new_bytes = Tuple::serialize_txn(&new_values, txn_mgr, txn_id)?;
         txn_mgr.put(txn_id, &tree, &existing_pk, &new_bytes)?;
@@ -3509,30 +3397,27 @@ impl Executor {
             )));
         }
 
-        let mut encoded_idx_writes = Vec::with_capacity(idx_writes.len());
+        let empty_idx_val: Vec<u8> = Vec::new();
         for (idx_meta, idx_tree, idx_key) in &idx_writes {
-            let (mut pks, old_raw) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, idx_key)?;
-            if idx_meta.unique
-                && pks.iter().any(|existing_pk| existing_pk != &pk_bytes)
-                && !Self::idx_cols(schema, &idx_meta.column_name)
-                    .is_some_and(|cp| cp.iter().any(|&i| matches!(values[i], Value::Null)))
-            {
-                return Err(Error::WriteConflict(format!(
-                    "Duplicate key violates unique index '{}'",
-                    idx_meta.name
-                )));
+            if idx_meta.unique {
+                let has_null = Self::idx_cols(schema, &idx_meta.column_name).is_some_and(|cp| {
+                    cp.iter()
+                        .any(|&i| matches!(values.get(i), Some(&Value::Null)))
+                });
+                if !has_null {
+                    let (pks, _) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, idx_key)?;
+                    if pks.iter().any(|existing_pk| existing_pk != &pk_bytes) {
+                        return Err(Error::WriteConflict(format!(
+                            "Duplicate key violates unique index '{}'",
+                            idx_meta.name
+                        )));
+                    }
+                }
             }
-            if !pks.contains(&pk_bytes) {
-                pks.push(pk_bytes.clone());
-                pks.sort();
-            }
-            encoded_idx_writes.push((idx_tree, idx_key, pks, old_raw));
+            let mut full_key = idx_key.clone();
+            full_key.extend_from_slice(&pk_bytes);
+            txn_mgr.put(txn_id, idx_tree, &full_key, &empty_idx_val)?;
         }
-
-        for (idx_tree, idx_key, pks, old_raw) in encoded_idx_writes {
-            Self::idx_write_all(txn_mgr, txn_id, idx_tree, idx_key, &pks, &old_raw)?;
-        }
-
         txn_mgr.put(txn_id, &tree, &pk_bytes, &row_bytes)?;
         if let Some(started) = insert_started {
             mitrdb_observe::record_profile_duration(
@@ -3556,6 +3441,7 @@ impl Executor {
         filter: Option<&BoundFilter>,
         pk_idx: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let ncols = 1usize;
         if let Some(bf) = filter {
             if let Some(ranges) = QueryEngine::extract_column_ranges(&bf.predicate, pk_idx) {
                 let mut seen_pks = HashSet::new();
@@ -3582,7 +3468,7 @@ impl Executor {
                 let Some(idx_tree) = catalog.index_tree(idx_meta.index_id) else {
                     continue;
                 };
-                let Some(ranges) = QueryEngine::extract_column_ranges(&bf.predicate, col_pos)
+                let Some(ranges) = QueryEngine::extract_index_column_ranges(&bf.predicate, col_pos)
                 else {
                     continue;
                 };
@@ -3601,18 +3487,16 @@ impl Executor {
                     let mut raw_scanned = 0usize;
                     let mut over_cap = false;
                     'collect: for r in &ranges {
-                        for (idx_key, encoded) in txn_mgr.range_scan(txn_id, &idx_tree, r)? {
-                            if idx_key.first() == Some(&OVERFLOW_KEY_TAG) {
-                                continue;
-                            }
+                        for (idx_key, _) in txn_mgr.range_scan(txn_id, &idx_tree, r)? {
                             raw_scanned += 1;
                             if raw_scanned > RANGE_DML_PK_CAP {
                                 over_cap = true;
                                 break 'collect;
                             }
-                            let ids = Self::idx_decode_entry(
-                                txn_mgr, txn_id, &idx_tree, &idx_key, &encoded, None,
-                            )?;
+                            let ids = match Self::idx_pk_from_full_key(&idx_key, ncols) {
+                                Some(pk) => vec![pk],
+                                None => Vec::new(),
+                            };
                             for pk in ids {
                                 if seen_pks.insert(pk.clone()) {
                                     pks.push(pk);
@@ -3639,13 +3523,11 @@ impl Executor {
                 let mut seen_pks = HashSet::new();
                 let mut out = Vec::new();
                 for r in &ranges {
-                    for (idx_key, encoded) in txn_mgr.range_scan(txn_id, &idx_tree, r)? {
-                        if idx_key.first() == Some(&OVERFLOW_KEY_TAG) {
-                            continue;
-                        }
-                        let pks = Self::idx_decode_entry(
-                            txn_mgr, txn_id, &idx_tree, &idx_key, &encoded, None,
-                        )?;
+                    for (idx_key, _) in txn_mgr.range_scan(txn_id, &idx_tree, r)? {
+                        let pks = match Self::idx_pk_from_full_key(&idx_key, ncols) {
+                            Some(pk) => vec![pk],
+                            None => Vec::new(),
+                        };
                         for pk in pks {
                             if !seen_pks.insert(pk.clone()) {
                                 continue;
@@ -3752,9 +3634,15 @@ impl Executor {
         }
 
         let mut lock_targets: Vec<(&Arc<mitrdb_txn::BPlusTree>, Vec<u8>)> = Vec::new();
+        let mut seen_lock_targets: HashSet<(usize, Vec<u8>)> = HashSet::new();
         for (old_pk_bytes, old_tuple, new_pk_bytes, new_tuple) in &planned_updates {
-            lock_targets.push((&tree, old_pk_bytes.clone()));
-            if new_pk_bytes != old_pk_bytes {
+            let tree_ptr = Arc::as_ptr(&tree) as usize;
+            if seen_lock_targets.insert((tree_ptr, old_pk_bytes.clone())) {
+                lock_targets.push((&tree, old_pk_bytes.clone()));
+            }
+            if new_pk_bytes != old_pk_bytes
+                && seen_lock_targets.insert((tree_ptr, new_pk_bytes.clone()))
+            {
                 lock_targets.push((&tree, new_pk_bytes.clone()));
             }
             for (idx_meta, col_pos, idx_tree) in &idx_trees {
@@ -3765,23 +3653,24 @@ impl Executor {
                 if !old_in && !new_in {
                     continue;
                 }
-                // Index entry is never written when membership + key + pk are unchanged: no lock needed.
                 if old_in && new_in && new_idx_key == old_idx_key && new_pk_bytes == old_pk_bytes {
                     continue;
                 }
-                lock_targets.push((idx_tree, old_idx_key.clone()));
-                if new_idx_key != old_idx_key {
+                let idx_ptr = Arc::as_ptr(idx_tree) as usize;
+                if seen_lock_targets.insert((idx_ptr, old_idx_key.clone())) {
+                    lock_targets.push((idx_tree, old_idx_key));
+                }
+                if seen_lock_targets.insert((idx_ptr, new_idx_key.clone())) {
                     lock_targets.push((idx_tree, new_idx_key));
                 }
             }
         }
         txn_mgr.acquire_exclusive_keys(txn_id, &lock_targets)?;
-
         let mut batch_seen_pks = HashSet::new();
         for (old_pk_bytes, _, new_pk_bytes, _) in &planned_updates {
             if !batch_seen_pks.insert(new_pk_bytes.clone()) {
                 return Err(Error::WriteConflict(format!(
-                    "Duplicate primary key in UPDATE on table '{}'",
+                    "Primary key conflict in UPDATE on table '{}'",
                     schema.name
                 )));
             }
@@ -3795,7 +3684,6 @@ impl Executor {
                 )));
             }
         }
-
         for (idx_meta, col_pos, idx_tree) in &idx_trees {
             if idx_meta.unique {
                 let mut batch_seen_keys = HashSet::new();
@@ -3803,7 +3691,10 @@ impl Executor {
                     if !Self::predicate_matches(schema, new_tuple, &idx_meta.predicate) {
                         continue;
                     }
-                    if col_pos.iter().any(|&i| matches!(new_tuple[i], Value::Null)) {
+                    if col_pos
+                        .iter()
+                        .any(|&i| matches!(new_tuple.get(i), Some(&Value::Null)))
+                    {
                         continue;
                     }
                     let new_idx_key = Self::ikey(col_pos, new_tuple);
@@ -3813,22 +3704,21 @@ impl Executor {
                             idx_meta.name
                         )));
                     }
-                    {
-                        let (existing_pks, _) =
-                            Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_idx_key)?;
-                        if existing_pks.iter().any(|existing_pk| {
-                            existing_pk != old_pk_bytes && !updating_old_pks.contains(existing_pk)
-                        }) {
-                            return Err(Error::WriteConflict(format!(
-                                "Duplicate key violates unique index '{}'",
-                                idx_meta.name
-                            )));
-                        }
+                    let (existing_pks, _) =
+                        Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_idx_key)?;
+                    if existing_pks.iter().any(|existing_pk| {
+                        existing_pk != old_pk_bytes && !updating_old_pks.contains(existing_pk)
+                    }) {
+                        return Err(Error::WriteConflict(format!(
+                            "Duplicate key violates unique index '{}'",
+                            idx_meta.name
+                        )));
                     }
                 }
             }
         }
 
+        let empty_idx: Vec<u8> = Vec::new();
         for (old_pk_bytes, old_tuple, new_pk_bytes, new_tuple) in &planned_updates {
             if new_pk_bytes != old_pk_bytes {
                 let _ = txn_mgr.delete(txn_id, &tree, old_pk_bytes)?;
@@ -3844,24 +3734,11 @@ impl Executor {
                 if old_in && new_in && old_idx_key == new_idx_key && old_pk_bytes == new_pk_bytes {
                     continue;
                 }
-                if true {
-                    let (mut pks, old_raw) =
-                        Self::idx_read_all(txn_mgr, txn_id, idx_tree, &old_idx_key)?;
-                    if !pks.is_empty() {
-                        pks.retain(|pk| pk != old_pk_bytes);
-                        Self::idx_write_all(
-                            txn_mgr,
-                            txn_id,
-                            idx_tree,
-                            &old_idx_key,
-                            &pks,
-                            &old_raw,
-                        )?;
-                    }
-                }
+                let mut old_full = old_idx_key.clone();
+                old_full.extend_from_slice(old_pk_bytes);
+                let _ = txn_mgr.delete(txn_id, idx_tree, &old_full)?;
             }
         }
-
         let mut updated = 0;
         for (old_pk_bytes, old_tuple, new_pk_bytes, new_tuple) in &planned_updates {
             if updated % 64 == 63 {
@@ -3869,7 +3746,6 @@ impl Executor {
             }
             let new_row_bytes = Tuple::serialize_txn(new_tuple, txn_mgr, txn_id)?;
             txn_mgr.put(txn_id, &tree, new_pk_bytes, &new_row_bytes)?;
-
             for (idx_meta, col_pos, idx_tree) in &idx_trees {
                 let old_idx_key = Self::ikey(col_pos, old_tuple);
                 let new_idx_key = Self::ikey(col_pos, new_tuple);
@@ -3881,20 +3757,12 @@ impl Executor {
                 if old_in && new_in && old_idx_key == new_idx_key && old_pk_bytes == new_pk_bytes {
                     continue;
                 }
-                if true {
-                    let (mut pks, old_raw) =
-                        Self::idx_read_all(txn_mgr, txn_id, idx_tree, &new_idx_key)?;
-                    if !pks.contains(new_pk_bytes) {
-                        pks.push(new_pk_bytes.clone());
-                        pks.sort();
-                    }
-                    Self::idx_write_all(txn_mgr, txn_id, idx_tree, &new_idx_key, &pks, &old_raw)?;
-                }
+                let mut new_full = new_idx_key.clone();
+                new_full.extend_from_slice(new_pk_bytes);
+                txn_mgr.put(txn_id, idx_tree, &new_full, &empty_idx)?;
             }
-
             updated += 1;
         }
-
         Ok(ExecutionResult::Affected(updated))
     }
 
@@ -4102,24 +3970,20 @@ impl Executor {
             let idx_tree = catalog.index_tree(idx_meta.index_id).ok_or_else(|| {
                 Error::TransactionError("Secondary index B+Tree not initialized".to_string())
             })?;
+            let ncols = Self::idx_cols(right_schema, &idx_meta.column_name)
+                .map(|v| v.len())
+                .unwrap_or(1);
             for key in &unique_keys {
-                let range = KeyRange::point(key.to_key_bytes());
+                let range = Self::idx_prefix_range(key.to_index_part_bytes().as_slice());
                 if is_serializable {
                     txn_mgr.lock_range(txn_id, &idx_tree, &range)?;
                 }
                 let idx_entries = txn_mgr.range_scan(txn_id, &idx_tree, &range)?;
-                for (idx_key, encoded_pks) in idx_entries {
-                    if idx_key.first() == Some(&OVERFLOW_KEY_TAG) {
-                        continue;
-                    }
-                    let pks = Self::idx_decode_entry(
-                        txn_mgr,
-                        txn_id,
-                        &idx_tree,
-                        &idx_key,
-                        &encoded_pks,
-                        None,
-                    )?;
+                for (idx_key, _) in idx_entries {
+                    let pks = match Self::idx_pk_from_full_key(&idx_key, ncols) {
+                        Some(pk) => vec![pk],
+                        None => Vec::new(),
+                    };
                     for pk_bytes in pks {
                         if !seen_pks.insert(pk_bytes.clone()) {
                             continue;
@@ -4169,7 +4033,7 @@ impl Executor {
         offset: usize,
         top_n: bool,
     ) -> Result<ExecutionResult> {
-        let range = KeyRange::point(lookup_value.to_key_bytes());
+        let range = Self::idx_prefix_range(lookup_value.to_index_part_bytes().as_slice());
         self.exec_index_range_scan(
             catalog,
             txn_mgr,
@@ -4208,6 +4072,13 @@ impl Executor {
         let idx_tree = catalog.index_tree(index_id).ok_or_else(|| {
             Error::TransactionError("Secondary index B+Tree not initialized".to_string())
         })?;
+        let ncols = catalog
+            .get_table_indexes(schema.table_id)
+            .iter()
+            .find(|m| m.index_id == index_id)
+            .and_then(|m| Self::idx_cols(schema, &m.column_name))
+            .map(|v| v.len())
+            .unwrap_or(1);
 
         if txn_mgr.isolation_level(txn_id) == Some(IsolationLevel::Serializable) {
             for range in ranges {
@@ -4231,18 +4102,11 @@ impl Executor {
 
         for range in ranges {
             let idx_entries = txn_mgr.range_scan(txn_id, &idx_tree, range)?;
-            for (idx_key, encoded_pks) in idx_entries {
-                if idx_key.first() == Some(&OVERFLOW_KEY_TAG) {
-                    continue;
-                }
-                let pks = Self::idx_decode_entry(
-                    txn_mgr,
-                    txn_id,
-                    &idx_tree,
-                    &idx_key,
-                    &encoded_pks,
-                    None,
-                )?;
+            for (idx_key, _) in idx_entries {
+                let pks = match Self::idx_pk_from_full_key(&idx_key, ncols) {
+                    Some(pk) => vec![pk],
+                    None => Vec::new(),
+                };
                 for pk_bytes in pks {
                     if !seen_pks.insert(pk_bytes.clone()) {
                         continue;
@@ -4306,6 +4170,13 @@ impl Executor {
         let idx_tree = catalog.index_tree(index_id).ok_or_else(|| {
             Error::TransactionError("Secondary index B+Tree not initialized".to_string())
         })?;
+        let ncols = catalog
+            .get_table_indexes(schema.table_id)
+            .iter()
+            .find(|m| m.index_id == index_id)
+            .and_then(|m| Self::idx_cols(schema, &m.column_name))
+            .map(|v| v.len())
+            .unwrap_or(1);
 
         let columns: Vec<String> = projection
             .iter()
@@ -4364,18 +4235,11 @@ impl Executor {
             } else {
                 txn_mgr.range_scan_directed(txn_id, &idx_tree, range, descending)?
             };
-            for (idx_key, encoded_pks) in idx_entries {
-                if idx_key.first() == Some(&OVERFLOW_KEY_TAG) {
-                    continue;
-                }
-                let mut pks = Self::idx_decode_entry(
-                    txn_mgr,
-                    txn_id,
-                    &idx_tree,
-                    &idx_key,
-                    &encoded_pks,
-                    None,
-                )?;
+            for (idx_key, _) in idx_entries {
+                let mut pks = match Self::idx_pk_from_full_key(&idx_key, ncols) {
+                    Some(pk) => vec![pk],
+                    None => Vec::new(),
+                };
                 if pk_descending {
                     pks.reverse();
                 }
@@ -4617,29 +4481,12 @@ impl Executor {
         let pk_slices: Vec<&[u8]> = to_delete.iter().map(|(pk, _)| pk.as_slice()).collect();
         let deleted = txn_mgr.delete_batch(txn_id, &tree, &pk_slices)?;
 
-        // Group index removals per distinct (tree, idx_key) so duplicate index keys
-        // undergo exactly one read-modify-write cycle instead of O(N) writes.
-        let mut idx_removals: std::collections::HashMap<(usize, Vec<u8>), HashSet<Vec<u8>>> =
-            std::collections::HashMap::new();
-        for (pk_bytes, tuple) in &to_delete {
-            for (idx_pos, (col_pos, _)) in idx_trees.iter().enumerate() {
-                let idx_key = Self::ikey(col_pos, tuple);
-                idx_removals
-                    .entry((idx_pos, idx_key))
-                    .or_default()
-                    .insert(pk_bytes.clone());
+        for (_pk_bytes, tuple) in &to_delete {
+            for (col_pos, idx_tree) in &idx_trees {
+                let full = Self::ikey_full(col_pos, tuple, schema);
+                let _ = txn_mgr.delete(txn_id, idx_tree, &full)?;
             }
         }
-
-        for ((idx_pos, idx_key), pks_to_remove) in idx_removals {
-            let (_, idx_tree) = &idx_trees[idx_pos];
-            let (mut pks, old_raw) = Self::idx_read_all(txn_mgr, txn_id, idx_tree, &idx_key)?;
-            if !pks.is_empty() {
-                pks.retain(|pk| !pks_to_remove.contains(pk));
-                Self::idx_write_all(txn_mgr, txn_id, idx_tree, &idx_key, &pks, &old_raw)?;
-            }
-        }
-
         Ok(ExecutionResult::Affected(deleted))
     }
 }

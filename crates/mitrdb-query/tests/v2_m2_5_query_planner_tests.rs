@@ -91,7 +91,9 @@ fn m2_5_planner_selects_index_range_scan_for_comparison_operators() {
             assert_eq!(index.name, "idx_items_price");
             assert_eq!(
                 ranges,
-                vec![KeyRange::from_exclusive(Value::Int64(100).to_key_bytes())]
+                vec![KeyRange::from_inclusive(
+                    Value::Int64(101).to_index_part_bytes()
+                )]
             );
         }
         other => panic!("Expected IndexRangeScan for >, got {:?}", other),
@@ -133,7 +135,9 @@ fn m2_5_planner_selects_index_range_scan_for_comparison_operators() {
             assert_eq!(index.name, "idx_items_price");
             assert_eq!(
                 ranges,
-                vec![KeyRange::to_inclusive(Value::Int64(500).to_key_bytes())]
+                vec![KeyRange::to_exclusive(
+                    Value::Int64(501).to_index_part_bytes()
+                )]
             );
         }
         other => panic!("Expected IndexRangeScan for <=, got {:?}", other),
@@ -190,15 +194,21 @@ fn m2_5_planner_compound_and_or_precedence_and_range_combining() {
             assert_eq!(
                 ranges,
                 vec![
-                    KeyRange::point(Value::Int64(10).to_key_bytes()),
-                    KeyRange::point(Value::Int64(20).to_key_bytes()),
+                    KeyRange::new(
+                        KeyBound::Included(Value::Int64(10).to_index_part_bytes()),
+                        KeyBound::Excluded(Value::Int64(11).to_index_part_bytes()),
+                    ),
+                    KeyRange::new(
+                        KeyBound::Included(Value::Int64(20).to_index_part_bytes()),
+                        KeyBound::Excluded(Value::Int64(21).to_index_part_bytes()),
+                    ),
                 ]
             );
         }
         other => panic!("Expected IndexRangeScan for OR, got {:?}", other),
     }
 
-    // 4. Overlapping OR ranges are merged into a single normalized range: [100, 300] OR [200, 400] -> [100, 400]
+    // 4. Overlapping OR ranges are merged
     let overlapping_or = engine
         .parse_and_plan(
             "SELECT * FROM items WHERE (price >= 100 AND price <= 300) OR (price >= 200 AND price <= 400)",
@@ -209,9 +219,9 @@ fn m2_5_planner_compound_and_or_precedence_and_range_combining() {
             assert_eq!(index.name, "idx_items_price");
             assert_eq!(
                 ranges,
-                vec![KeyRange::inclusive(
-                    Value::Int64(100).to_key_bytes(),
-                    Value::Int64(400).to_key_bytes(),
+                vec![KeyRange::new(
+                    KeyBound::Included(Value::Int64(100).to_index_part_bytes()),
+                    KeyBound::Excluded(Value::Int64(401).to_index_part_bytes()),
                 )]
             );
         }

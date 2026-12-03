@@ -64,6 +64,48 @@ pub enum Value {
 }
 
 impl Value {
+    /// Order-preserving index part: Text/Bytes = tag + 0x00-escaped payload + [0,0] terminator, else raw to_key_bytes.
+    pub fn to_index_part_bytes(&self) -> Vec<u8> {
+        match self {
+            Value::Text(s) => {
+                let mut o = vec![2u8];
+                for &b in s.as_bytes() {
+                    if b == 0 {
+                        o.extend_from_slice(&[0, 0xFF]);
+                    } else {
+                        o.push(b);
+                    }
+                }
+                o.extend_from_slice(&[0, 0]);
+                o
+            }
+            Value::Bytes(b) => {
+                let mut o = vec![4u8];
+                for &x in b {
+                    if x == 0 {
+                        o.extend_from_slice(&[0, 0xFF]);
+                    } else {
+                        o.push(x);
+                    }
+                }
+                o.extend_from_slice(&[0, 0]);
+                o
+            }
+            _ => self.to_key_bytes(),
+        }
+    }
+    pub fn index_prefix_succ(p: &[u8]) -> Option<Vec<u8>> {
+        let mut s = p.to_vec();
+        while let Some(l) = s.last_mut() {
+            if *l == 0xFF {
+                s.pop();
+            } else {
+                *l += 1;
+                break;
+            }
+        }
+        if s.is_empty() { None } else { Some(s) }
+    }
     pub fn to_key_bytes(&self) -> Vec<u8> {
         match self {
             Value::Null => vec![0],
@@ -2263,7 +2305,10 @@ impl QueryEngine {
                             if prefix.is_empty() {
                                 vec![r]
                             } else {
-                                match Self::extract_column_ranges(&bf.predicate, first_sort_col) {
+                                match Self::extract_index_column_ranges(
+                                    &bf.predicate,
+                                    first_sort_col,
+                                ) {
                                     None => vec![r],
                                     Some(trs) => trs
                                         .into_iter()
@@ -2271,17 +2316,11 @@ impl QueryEngine {
                                             let start = match tr.start {
                                                 KeyBound::Included(b) => {
                                                     let mut k = prefix.clone();
-                                                    k.extend_from_slice(
-                                                        &(b.len() as u32).to_be_bytes(),
-                                                    );
                                                     k.extend_from_slice(&b);
                                                     KeyBound::Included(k)
                                                 }
                                                 KeyBound::Excluded(b) => {
                                                     let mut k = prefix.clone();
-                                                    k.extend_from_slice(
-                                                        &(b.len() as u32).to_be_bytes(),
-                                                    );
                                                     k.extend_from_slice(&b);
                                                     KeyBound::Excluded(k)
                                                 }
@@ -2292,17 +2331,11 @@ impl QueryEngine {
                                             let end = match tr.end {
                                                 KeyBound::Included(b) => {
                                                     let mut k = prefix.clone();
-                                                    k.extend_from_slice(
-                                                        &(b.len() as u32).to_be_bytes(),
-                                                    );
                                                     k.extend_from_slice(&b);
                                                     KeyBound::Included(k)
                                                 }
                                                 KeyBound::Excluded(b) => {
                                                     let mut k = prefix.clone();
-                                                    k.extend_from_slice(
-                                                        &(b.len() as u32).to_be_bytes(),
-                                                    );
                                                     k.extend_from_slice(&b);
                                                     KeyBound::Excluded(k)
                                                 }
@@ -2361,7 +2394,7 @@ impl QueryEngine {
                         }
                         Some(bf) => {
                             if let Some(ranges) =
-                                Self::extract_column_ranges(&bf.predicate, first_sort_col)
+                                Self::extract_index_column_ranges(&bf.predicate, first_sort_col)
                             {
                                 return PhysicalPlan::IndexOrderedScan {
                                     schema,
@@ -2381,7 +2414,8 @@ impl QueryEngine {
                                     .iter()
                                     .position(|c| c.name == idx_meta.column_name)
                                     .is_some_and(|c_idx| {
-                                        Self::extract_column_ranges(&bf.predicate, c_idx).is_some()
+                                        Self::extract_index_column_ranges(&bf.predicate, c_idx)
+                                            .is_some()
                                     })
                             });
                             if !any_other_idx_bounded {
@@ -2451,7 +2485,7 @@ impl QueryEngine {
                     .columns
                     .iter()
                     .position(|c| c.name == idx_meta.column_name)
-                    && let Some(ranges) = Self::extract_column_ranges(&bf.predicate, col_idx)
+                    && let Some(ranges) = Self::extract_index_column_ranges(&bf.predicate, col_idx)
                 {
                     let score = Self::score_index_ranges(&ranges);
                     let replace = match &best_candidate {
@@ -2535,8 +2569,7 @@ impl QueryEngine {
                 let Some((_, v)) = eqs.iter().find(|(c, _)| *c == ci) else {
                     break;
                 };
-                let kb = v.to_key_bytes();
-                prefix.extend_from_slice(&(kb.len() as u32).to_be_bytes());
+                let kb = v.to_index_part_bytes();
                 prefix.extend_from_slice(&kb);
                 k += 1;
             }
@@ -2657,6 +2690,105 @@ impl QueryEngine {
             BoundPredicate::Or(left, right) => {
                 let lr = Self::extract_column_ranges(left, target_col)?;
                 let rr = Self::extract_column_ranges(right, target_col)?;
+                Some(Self::union_range_sets(lr, rr))
+            }
+        }
+    }
+
+    /// Same as extract_column_ranges but for secondary-index trees: keys are (encode_part(col)..., PK).
+    /// Eq -> [prefix, succ), Gt -> [succ, inf), Ge -> [prefix, inf), Lt -> (-inf, prefix), Le -> (-inf, succ).
+    pub fn extract_index_column_ranges(
+        pred: &BoundPredicate,
+        target_col: usize,
+    ) -> Option<Vec<KeyRange>> {
+        match pred {
+            BoundPredicate::Comparison {
+                column_idx,
+                op,
+                value,
+            } => {
+                if *column_idx != target_col {
+                    return None;
+                }
+                if matches!(value, Value::Null) {
+                    return Some(vec![KeyRange::exclusive(vec![0], vec![0])]);
+                }
+                let prefix = value.to_index_part_bytes();
+                let succ = Value::index_prefix_succ(&prefix);
+                match op {
+                    CompareOp::Eq => Some(vec![match succ {
+                        Some(s) => KeyRange::new(KeyBound::Included(prefix), KeyBound::Excluded(s)),
+                        None => KeyRange::from_inclusive(prefix),
+                    }]),
+                    CompareOp::Gt => Some(vec![match succ {
+                        Some(s) => KeyRange::from_inclusive(s),
+                        None => KeyRange::exclusive(vec![0], vec![0]),
+                    }]),
+                    CompareOp::Ge => Some(vec![KeyRange::from_inclusive(prefix)]),
+                    CompareOp::Lt => Some(vec![KeyRange::to_exclusive(prefix)]),
+                    CompareOp::Le => Some(vec![match succ {
+                        Some(s) => KeyRange::to_exclusive(s),
+                        None => KeyRange::full(),
+                    }]),
+                    CompareOp::Ne => None,
+                    CompareOp::Like => match value {
+                        Value::Text(p) => {
+                            let mut pre: Vec<u8> = Vec::new();
+                            for c in p.chars() {
+                                if c == '%' || c == '_' {
+                                    break;
+                                }
+                                pre.extend_from_slice(c.to_string().as_bytes());
+                            }
+                            if pre.is_empty() {
+                                None
+                            } else {
+                                let mut enc = vec![2u8];
+                                for &b in &pre {
+                                    if b == 0 {
+                                        enc.extend_from_slice(&[0, 0xFF]);
+                                    } else {
+                                        enc.push(b);
+                                    }
+                                }
+                                let s = Value::index_prefix_succ(&enc);
+                                Some(vec![match s {
+                                    Some(x) => KeyRange::new(
+                                        KeyBound::Included(enc),
+                                        KeyBound::Excluded(x),
+                                    ),
+                                    None => KeyRange::from_inclusive(enc),
+                                }])
+                            }
+                        }
+                        _ => None,
+                    },
+                }
+            }
+            BoundPredicate::IsNull(column_idx) => {
+                if *column_idx == target_col {
+                    Some(vec![KeyRange::new(
+                        KeyBound::Included(vec![0]),
+                        KeyBound::Excluded(vec![1]),
+                    )])
+                } else {
+                    None
+                }
+            }
+            BoundPredicate::IsNotNull(_) => None,
+            BoundPredicate::And(l, r) => {
+                let lr = Self::extract_index_column_ranges(l, target_col);
+                let rr = Self::extract_index_column_ranges(r, target_col);
+                match (lr, rr) {
+                    (Some(a), Some(b)) => Some(Self::intersect_range_sets(&a, &b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
+            BoundPredicate::Or(l, r) => {
+                let lr = Self::extract_index_column_ranges(l, target_col)?;
+                let rr = Self::extract_index_column_ranges(r, target_col)?;
                 Some(Self::union_range_sets(lr, rr))
             }
         }
