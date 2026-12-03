@@ -78,8 +78,8 @@ fn wal_golden_insert_500x100b() {
     let delta = wal_bytes(&wal) - before;
     assert!(delta > 0, "WAL must grow on insert");
     assert!(
-        delta < 207_000,
-        "INSERT WAL blowup: delta={} threshold=207000 baseline=172044",
+        delta < 180_000,
+        "INSERT WAL blowup: delta={} threshold=180000 baseline=155772",
         delta
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -125,8 +125,8 @@ fn wal_golden_update_200x500b_1char() {
     let delta = wal_bytes(&wal) - before;
     assert!(delta > 0, "WAL must grow on update");
     assert!(
-        delta < 38_000,
-        "UPDATE WAL blowup: delta={} threshold=38000 baseline=31000",
+        delta < 30_000,
+        "UPDATE WAL blowup: delta={} threshold=30000 baseline=26200",
         delta
     );
     let _ = std::fs::remove_dir_all(dir);

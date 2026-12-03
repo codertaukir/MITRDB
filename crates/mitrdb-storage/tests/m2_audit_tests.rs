@@ -203,10 +203,10 @@ fn test_corrupt_and_truncated_wal_records() {
     let wal_path = temp_dir.join("test.wal");
     let _ = std::fs::remove_dir_all(&temp_dir);
 
-    let bad_short_buf = vec![0u8; 45];
+    let bad_short_buf = vec![0u8; 40];
     match LogRecord::deserialize(&bad_short_buf) {
         Err(Error::WalCorrupted(msg)) => assert!(msg.contains("too short")),
-        _ => panic!("Expected WalCorrupted for 45-byte buffer"),
+        _ => panic!("Expected WalCorrupted for 40-byte buffer"),
     }
 
     {

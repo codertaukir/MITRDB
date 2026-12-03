@@ -12,11 +12,13 @@ use mitrdb_observe::GLOBAL_METRICS;
 use crate::crc32c::{self, Crc32cHasher};
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024; // 64 MB (High-throughput production standard)
 pub const MIN_WAL_SEGMENT_BYTES: u64 = 64;
-const CHECKPOINT_META_VERSION: u32 = 1;
+const CHECKPOINT_META_VERSION: u32 = 2;
 const CHECKPOINT_META_SIZE: usize = 60;
 const SYS_TXN_ID_MIN: TxnId = 1_000_000_000;
 /// Fixed (non-payload) part of a serialized log record, excluding the trailing CRC.
-const LOG_RECORD_FIXED_HEADER: usize = 4 + 8 + 8 + 8 + 1 + 4 + 2 + 8 + 2 + 2;
+/// WAL v2: CLR keeps 47-byte header (undo_next_lsn), others use 39-byte header.
+const LOG_RECORD_BASE_HEADER: usize = 4 + 8 + 8 + 8 + 1 + 4 + 2 + 2 + 2;
+const LOG_RECORD_CLR_HEADER: usize = LOG_RECORD_BASE_HEADER + 8;
 /// Initial capacity of the pending-bytes arena.
 const PENDING_ARENA_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Above this capacity an emptied arena is shrunk back (a bulk statement can grow it to tens of MB).
@@ -314,8 +316,16 @@ impl LogRecord {
     }
 
     /// Exact number of bytes `serialize_append` / `serialize_into` will produce.
+    pub fn header_len(&self) -> usize {
+        if self.record_type == LogRecordType::Clr {
+            LOG_RECORD_CLR_HEADER
+        } else {
+            LOG_RECORD_BASE_HEADER
+        }
+    }
+
     pub fn serialized_size(&self) -> usize {
-        LOG_RECORD_FIXED_HEADER + self.redo_data.len() + self.undo_data.len() + 4
+        self.header_len() + self.redo_data.len() + self.undo_data.len() + 4
     }
 
     /// Appends this record's serialized bytes to the END of `buf` (existing
@@ -324,18 +334,32 @@ impl LogRecord {
         let total_size = self.serialized_size();
         buf.reserve(total_size);
 
-        let mut hdr = [0u8; 47];
-        hdr[0..4].copy_from_slice(&(total_size as u32).to_le_bytes());
-        hdr[4..12].copy_from_slice(&self.lsn.to_le_bytes());
-        hdr[12..20].copy_from_slice(&self.prev_lsn.to_le_bytes());
-        hdr[20..28].copy_from_slice(&self.txn_id.to_le_bytes());
-        hdr[28] = self.record_type as u8;
-        hdr[29..33].copy_from_slice(&self.page_id.to_le_bytes());
-        hdr[33..35].copy_from_slice(&self.offset.to_le_bytes());
-        hdr[35..43].copy_from_slice(&self.undo_next_lsn.to_le_bytes());
-        hdr[43..45].copy_from_slice(&(self.redo_data.len() as u16).to_le_bytes());
-        hdr[45..47].copy_from_slice(&(self.undo_data.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&hdr);
+        if self.record_type == LogRecordType::Clr {
+            let mut hdr = [0u8; 47];
+            hdr[0..4].copy_from_slice(&(total_size as u32).to_le_bytes());
+            hdr[4..12].copy_from_slice(&self.lsn.to_le_bytes());
+            hdr[12..20].copy_from_slice(&self.prev_lsn.to_le_bytes());
+            hdr[20..28].copy_from_slice(&self.txn_id.to_le_bytes());
+            hdr[28] = self.record_type as u8;
+            hdr[29..33].copy_from_slice(&self.page_id.to_le_bytes());
+            hdr[33..35].copy_from_slice(&self.offset.to_le_bytes());
+            hdr[35..43].copy_from_slice(&self.undo_next_lsn.to_le_bytes());
+            hdr[43..45].copy_from_slice(&(self.redo_data.len() as u16).to_le_bytes());
+            hdr[45..47].copy_from_slice(&(self.undo_data.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+        } else {
+            let mut hdr = [0u8; 39];
+            hdr[0..4].copy_from_slice(&(total_size as u32).to_le_bytes());
+            hdr[4..12].copy_from_slice(&self.lsn.to_le_bytes());
+            hdr[12..20].copy_from_slice(&self.prev_lsn.to_le_bytes());
+            hdr[20..28].copy_from_slice(&self.txn_id.to_le_bytes());
+            hdr[28] = self.record_type as u8;
+            hdr[29..33].copy_from_slice(&self.page_id.to_le_bytes());
+            hdr[33..35].copy_from_slice(&self.offset.to_le_bytes());
+            hdr[35..37].copy_from_slice(&(self.redo_data.len() as u16).to_le_bytes());
+            hdr[37..39].copy_from_slice(&(self.undo_data.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+        }
         buf.extend_from_slice(&self.redo_data);
         buf.extend_from_slice(&self.undo_data);
         buf.extend_from_slice(&[0u8; 4]);
@@ -361,7 +385,7 @@ impl LogRecord {
     }
 
     pub fn deserialize(buf: &[u8]) -> Result<Self> {
-        if buf.len() < 51 {
+        if buf.len() < 43 {
             return Err(Error::WalCorrupted(
                 "Log record buffer too short".to_string(),
             ));
@@ -389,11 +413,33 @@ impl LogRecord {
         let record_type = LogRecordType::from_u8(buf[28])?;
         let page_id = u32::from_le_bytes(buf[29..33].try_into().unwrap());
         let offset = u16::from_le_bytes(buf[33..35].try_into().unwrap());
-        let undo_next_lsn = u64::from_le_bytes(buf[35..43].try_into().unwrap());
-        let redo_len = u16::from_le_bytes(buf[43..45].try_into().unwrap()) as usize;
-        let undo_len = u16::from_le_bytes(buf[45..47].try_into().unwrap()) as usize;
-
-        let payload_start = 47;
+        let (undo_next_lsn, redo_len, undo_len, payload_start) = if record_type
+            == LogRecordType::Clr
+        {
+            if buf.len() < 51 {
+                return Err(Error::WalCorrupted(
+                    "Log record buffer too short for CLR".to_string(),
+                ));
+            }
+            (
+                u64::from_le_bytes(buf[35..43].try_into().unwrap()),
+                u16::from_le_bytes(buf[43..45].try_into().unwrap()) as usize,
+                u16::from_le_bytes(buf[45..47].try_into().unwrap()) as usize,
+                47,
+            )
+        } else {
+            if buf.len() >= 47 && buf[35..43] == [0xFF; 8] {
+                return Err(Error::WalCorrupted(
+                    "WAL format v1 (47-byte header) no longer supported, delete WAL and re-create DB - v2 uses 39-byte header for non-CLR".to_string(),
+                ));
+            }
+            (
+                INVALID_LSN,
+                u16::from_le_bytes(buf[35..37].try_into().unwrap()) as usize,
+                u16::from_le_bytes(buf[37..39].try_into().unwrap()) as usize,
+                39,
+            )
+        };
         let redo_end = payload_start + redo_len;
         let undo_end = redo_end + undo_len;
 
@@ -1076,7 +1122,7 @@ impl WalManager {
                 let mut size_buf = [0u8; 4];
                 file.read_exact(&mut size_buf)?;
                 let total_size = u32::from_le_bytes(size_buf) as usize;
-                if !(51..=131_121).contains(&total_size) {
+                if !(43..=131_121).contains(&total_size) {
                     if is_last_segment {
                         file.set_len(offset)?;
                         file.sync_all()?;
@@ -1098,10 +1144,21 @@ impl WalManager {
                     if remaining >= 47 {
                         let mut hdr = [0u8; 43];
                         file.read_exact(&mut hdr)?;
-                        let _ = LogRecordType::from_u8(hdr[24])?;
-                        let redo_len = u16::from_le_bytes(hdr[39..41].try_into().unwrap()) as usize;
-                        let undo_len = u16::from_le_bytes(hdr[41..43].try_into().unwrap()) as usize;
-                        if 47 + redo_len + undo_len + 4 != total_size {
+                        let rec_type = LogRecordType::from_u8(hdr[24])?;
+                        let (hdr_len, redo_len, undo_len) = if rec_type == LogRecordType::Clr {
+                            (
+                                47,
+                                u16::from_le_bytes(hdr[39..41].try_into().unwrap()) as usize,
+                                u16::from_le_bytes(hdr[41..43].try_into().unwrap()) as usize,
+                            )
+                        } else {
+                            (
+                                39,
+                                u16::from_le_bytes(hdr[31..33].try_into().unwrap()) as usize,
+                                u16::from_le_bytes(hdr[33..35].try_into().unwrap()) as usize,
+                            )
+                        };
+                        if hdr_len + redo_len + undo_len + 4 != total_size {
                             return Err(Error::WalCorrupted(
                                 "Invalid payload bounds in WAL header".to_string(),
                             ));
@@ -2471,7 +2528,7 @@ impl WalManager {
                     ));
                 }
                 let total_size = u32::from_le_bytes(size_buf) as usize;
-                if !(51..=131_121).contains(&total_size) {
+                if !(43..=131_121).contains(&total_size) {
                     return Err(Error::WalCorrupted(
                         "Record length less than minimum header".to_string(),
                     ));
