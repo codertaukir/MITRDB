@@ -920,10 +920,10 @@ impl BPlusTree {
                     redo_cnt.clear();
                     redo_cnt.extend_from_slice(&(new_key_cnt as u16).to_le_bytes());
                     let tail_len = new_payload_len - ipos;
+                    // Undo = only the shifted old tail. Trailing zeros beyond old_len
+                    // are free space once key_cnt is undone, so no zero padding.
                     undo_tail.clear();
-                    undo_tail.resize(tail_len, 0);
-                    let existing_tail = old_payload_len - ipos;
-                    undo_tail[..existing_tail].copy_from_slice(&buf[ipos..old_payload_len]);
+                    undo_tail.extend_from_slice(&buf[ipos..old_payload_len]);
                     redo_tail.clear();
                     redo_tail.resize(tail_len, 0);
                     redo_tail[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
