@@ -1,5 +1,5 @@
-# MITRDB Quickstart — copy-paste karke apne code me daalo
-Sab examples verified APIs par hain.
+# MITRDB Quickstart — copy-paste into your code
+All examples are on verified APIs.
 ## 0. Dependency + open
 ```toml
 [dependencies]
@@ -57,9 +57,9 @@ db.execute_sql("INSERT INTO users (id, name) VALUES (1, 'Asha') ON CONFLICT (id)
 db.table("users").add_check_in("status", &[val("active"), val("banned")])?;
 db.table("users").insert(&[("id", val(1)), ("status", val("active"))])?; // ok
 // ORM: #[col(check = "in ('active','banned')")] status: String,
-// Aur: #[col(check = ">= 0")], #[col(check = "like 'A%'")]. NULL hamesha pass.
+// And: #[col(check = ">= 0")], #[col(check = "like 'A%'")]. NULL always passes.
 ```
-## 5. Partial unique — sirf SQL, Table API me WHERE nahi hai
+## 5. Partial unique — SQL only, no WHERE in Table API
 ```rust
 db.execute_sql("CREATE UNIQUE INDEX users_email_active ON users (email) WHERE revoked_at IS NULL")?;
 ```
@@ -84,7 +84,7 @@ db.execute_sql("ROLLBACK TO a")?;
 db.execute_sql("RELEASE a")?;
 db.execute_sql("COMMIT")?;
 ```
-## 9. Sessions — Axum ke liye
+## 9. Sessions — for Axum
 ```rust
 let sid = db.create_session();
 let users = db.session_table(sid, "users");
@@ -102,33 +102,33 @@ db.close_session(sid)?;
 ## 10. Pagination
 ```rust
 db.table("users").find().order_by("id").limit(10).offset(20).run()?;
-db.find(User::id.gt(last_id)).order_by(User::id).limit(10).run()?; // cursor, bade table par yahi
+db.find(User::id.gt(last_id)).order_by(User::id).limit(10).run()?; // cursor, use this on large table
 ```
 ## 11. Parameters
 ```rust
 db.execute_sql_params("INSERT INTO users VALUES ($1, $2)", &[val(1), val("O'Brien")])?;
 db.execute_sql_params("UPDATE users SET age = age + $1 WHERE id = $2", &[val(1), val(7)])?;
 ```
-## 12. BLOB — 256 KiB se upar
+## 12. BLOB — above 256 KiB
 ```rust
 let w = db.begin_blob_write_default()?; // max 128 MiB
 db.write_blob_chunk(&w, &chunk)?; // chunk <= 64 KiB
 let blob_ref = db.finish_blob_write(w)?;
 ```
 ## Kaunsi API kab?
-| Kaam | Use karo |
+| Kaam | Use do |
 |---|---|
 | Jaldi CRUD | `db.table("...")` |
 | Type-safe model | `mitrdb-orm` `Model` |
-| UPSERT/CHECK/FK/DEFAULT wali table | Table/ORM, raw SQL refused hoga |
+| UPSERT/CHECK/FK/DEFAULT table | Table/ORM, raw SQL refused |
 | Partial unique | Sirf `execute_sql("CREATE UNIQUE INDEX ... WHERE ...")` |
 | Axum concurrent txn | `create_session` + `session_table` / `session_orm` |
 ## 5 galtiyan
-1. FK/CHECK/DEFAULT wali table par raw SQL INSERT — refused hoga.
-2. UNIQUE me kai NULL allowed, sirf asli duplicate reject.
-3. Bina filter ke update/delete — ORM error dega, sab rows ke liye `.all()`.
-4. Ek-ek row autocommit slow hai — batch VALUES ya ek BEGIN..COMMIT.
-5. Bade table par COUNT(*) full scan hai — counter table rakho.
+1. Raw SQL INSERT on FK/CHECK/DEFAULT table — will be refused.
+2. Many NULLs allowed in UNIQUE, only real duplicate rejected.
+3. Update/delete without filter — ORM gives error, use `.all()` for all rows.
+4. One-by-one row autocommit is slow — batch VALUES or one BEGIN..COMMIT.
+5. COUNT(*) on large table is full scan — keep counter table.
 Detail: [README](../README.md) · [ORM](ORM.md) · [Limits](LIMITATIONS.md) · [Roadmap](../ROADMAP.md)
 
 ## 13. InsertMany Async - batch-500

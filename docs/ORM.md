@@ -32,19 +32,19 @@ db.sync::<User>()?;                                 // create or update the tabl
 | `index` | Non-unique index. |
 | `created_at` / `updated_at` | Set to now on insert; `updated_at` is refreshed on every update. |
 | `references = "table.col"` | Foreign key (RESTRICT by default). The parent column must be its primary key. Add `on_delete = "cascade"` for ON DELETE CASCADE (cascade is not atomic). |
-| `default = ..` | Schema DEFAULT. Text: `default = "'active'"`, int: `default = "5"`, bool: `default = "false"`. Column chhodne par lagta hai. |
-| `check = ">= 0"` | CHECK constraint. Ops: `= != > < >= <=`, `like 'A%'`, `in ('a','b')`. Repeat `check` for several. `NULL` hamesha pass. |
+| `default = ..` | Schema DEFAULT. Text: `default = "'active'"`, int: `default = "5"`, bool: `default = "false"`. Applies when column is omitted. |
+| `check = ">= 0"` | CHECK constraint. Ops: `= != > < >= <=`, `like 'A%'`, `in ('a','b')`. Repeat `check` for several. `NULL` always passes. |
 
 ## UPSERT
 
-ORM me `upsert` hai:
+ORM has `upsert`:
 
 ```rust
 db.upsert(&user, &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
 db.upsert_do_nothing(&user, &["id"])?;
 ```
 
-Table API ya SQL bhi chalta hai:
+Table API or SQL also works:
 
 ```rust
 db.table("users").upsert(&[("id", val(1))], &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
@@ -97,7 +97,7 @@ db.delete::<User>().filter(User::id.eq(1)).run()?;
 
 ## TextStore (long text)
 
-`TEXT` and `BYTES` values up to 16 KB (16,384 bytes) are stored natively in the database via transactional overflow page chains. For larger payloads (e.g., 140 KB+ documents or media), use `TextStore` (`put` / `get` / `delete` / `put_and`): the text goes to an external file while the row keeps a reference (not atomic with the WAL, in-process only).
+`TEXT` and `BYTES` values up to 256 KiB + 1 byte are stored natively in the database via transactional overflow page chains. For larger payloads, use the streaming BLOB API (up to 128 MiB, transactional) or `TextStore` (`put` / `get` / `delete` / `put_and`): the text goes to an external file while the row keeps a reference (not atomic with the WAL, in-process only).
 
 ## TCP clients
 

@@ -204,7 +204,7 @@ db.table("users").add_check_in("status", &[val("active"), val("banned")])?;
 // ORM: #[col(check = "in ('active','banned')")] status: String,
 db.execute_sql("CREATE UNIQUE INDEX users_email_active ON users (email) WHERE revoked_at IS NULL")?;
 ```
-Poora guide: [docs/QUICKSTART.md](docs/QUICKSTART.md). ORM me upsert nahi hai — Table API ya SQL UPSERT use karo.
+Full guide: [docs/QUICKSTART.md](docs/QUICKSTART.md). ORM has no upsert — Use Table API or SQL UPSERT.
 
 ### Per-request sessions (`session_table` & `session_orm`)
 
@@ -277,7 +277,7 @@ Know these before you use MITRDB.
 
 ## Benchmarks
 
-All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers alag hai, see 2026-12-01 evening section. Same disk pe hi compare karo.
+All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers are different, see 2026-12-01 evening section. Compare only on same disk.
 
 All numbers are measured on Linux (4 cores) using release builds. Real-disk numbers are on btrfs, where one fsync takes about 12 ms (measured with `dd oflag=dsync`). Run-to-run spread on real disk is large, so treat them as indicative only.
 
@@ -332,7 +332,7 @@ Every item was run a small number of times on one machine; counts and exact scop
 
 ## Roadmap
 
-Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) chal rahi hai.
+Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) in progress.
 Poora tracker: [ROADMAP.md](ROADMAP.md). Copy-paste usage: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 Out of scope: NoSQL, replication, consensus, sharding. Single-node, Linux-only.
 
@@ -345,12 +345,12 @@ MITRDB is at `v0.1.0` (single-node, Linux-only). Issues, benchmarks, and discuss
 
 Licensed under the Apache License, Version 2.0. See the [LICENSE](LICENSE) file for details.
 
-## 2026-11-30 - Perf + MITRLY Status (superseded, see 2026-12-01 evening below - S8/S3/S4/S5 ab done hai)
+## 2026-11-30 - Perf + MITRLY Status (superseded, see 2026-12-01 evening below - S8/S3/S4/S5 are now done)
 Perf: raw insert median 62k rows/sec (58k-65k range), durable 50k, full-scan p50 48.7ms - perf_bench 25000 rows, 50 scans, batch 250.
 Commits: 21551aa batched InsertMany, c779d05 put_pre_locked, 2ad429d lockbook cleanup, 460a455 roadmap docs, clippy clean.
-Soak: 6h no-vacuum PASS (peak 572MB) + 1h VACUUM PASS (3600s, VACUUM_SECS=60, rows=79450 checked=119175 lost=0 phantom=0, peak 20MB growth 16MB - vacuum ne MVCC fix kiya).
+Soak: 6h no-vacuum PASS (peak 572MB) + 1h VACUUM PASS (3600s, VACUUM_SECS=60, rows=79450 checked=119175 lost=0 phantom=0, peak 20MB growth 16MB - vacuum fixed MVCC buildup).
 Clippy: workspace clean, duplicate-PK InsertMany test PASS.
-MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-request sessions, M3 unique TEXT many NULL, M7 InsertMany, M8 crash recovery. Baki: S8 UPSERT D1 in-progress, S3 partial unique nahi, S4 composite secondary confirm karna hai, S5 FK app-enforced, M10 70+ tables boot cost check baki.
+MITRLY: MUST core ready - M1 256 KiB + 1 byte SQL literal via overflow + 128 MiB streaming BLOB, M2 per-request sessions, M3 unique TEXT many NULL, M7 InsertMany, M8 crash recovery. Remaining: S8 UPSERT D1 in-progress, S3 partial unique not done, S4 composite secondary needs confirmation, S5 FK app-enforced, M10 70+ tables boot cost check remaining.
 
 
 
@@ -361,16 +361,16 @@ UUID: `UUID` type done, 13 tests PASS, no perf regression on `INT` path (stash t
 
 ## 2026-12-02 - Network Fast Users Secured (TLS + AUTH)
 TCP `ASYNC <SQL>` prefix: normal message Async, default Sync (payment). `execute_in_session_async` + thread-local `ForceAsyncCommit`. Probe `fast_users_secured_probe` (TLS + AUTH ON).
-1-row/frame: 16 user 7261 rows/s p50 1.42ms, 64 user 6530-8339 rows/s, 128 user 8421 rows/s p99 96-190ms - throughput flat, bottleneck per-frame + contention, sirf Async nahi.
-Batch-100/frame: 64 user 59680 rows/s, 0.96ms/row, 0 error - batching hi asli fix hai. Tokio network-only aage, multi-node hold pe hai.
+1-row/frame: 16 user 7261 rows/s p50 1.42ms, 64 user 6530-8339 rows/s, 128 user 8421 rows/s p99 96-190ms - throughput flat, bottleneck per-frame + contention, not Async alone.
+Batch-100/frame: 64 user 59680 rows/s, 0.96ms/row, 0 error - batching is the real fix. Tokio network-only next, multi-node on hold.
 
 ## 2026-12-02 - Tokio Network-Only (User -> Server -> DB)
-Architecture: User -> Server (Tokio) -> DB. DB kabhi direct user se baat nahi karta. Tokio sirf Server ka network hissa hai — accept + TLS + AUTH + framing. DB wahi sync/blocking, `spawn_blocking` se. Purana TCP server fallback ke liye rakha hai. Tokio pe BLOB abhi `BLOB_NOT_SUPPORTED_TOKIO` deta hai, BLOB ke liye purana server use karo.
+Architecture: User -> Server (Tokio) -> DB. DB never talks directly to the user. Tokio is only the Server network part — accept + TLS + AUTH + framing. DB stays sync/blocking, via `spawn_blocking`. Old TCP server kept as fallback. Tokio BLOB still returns `BLOB_NOT_SUPPORTED_TOKIO`, use old server for BLOB.
 Commit: b21e373 Tokio network-only: accept + TLS + AUTH + framing, DB via spawn_blocking.
 Tests: `tokio_basic_probe` PASS — PING + CREATE + INSERT + SELECT + ASYNC + QUIT. `tokio_fast_users_probe` PASS — TLS + AUTH, 16 users batch-10 8000 rows errs 0, 32 users batch-100 320000 rows errs 0.
-Numbers (same load, same VM): 16 users batch-10 cold — Tokio 3947 rows/s vs purana 8790 rows/s (cold-start farak). 32 users batch-100 warm — Tokio 11078 rows/s vs purana 10784 rows/s, req p50 276ms vs 271ms, p99 661ms vs 825ms — barabar, Tokio p99 thoda behtar. Handshake Tokio 10ms vs purana 1ms — TLS async scheduling, tune baki hai.
-Soak (VM): 1 min PASS 20 rounds growth 0MB, 5 min PASS 139 rounds growth 0MB, 10 min PASS 294 rounds growth 1MB. 30 min user ne stop karwaya, skip.
-Aage fast karne ke liye: batch B-tree leaf-latch (1 leaf lock me 100 rows), WAL group-commit, Tokio worker + vectored write, DB worker pool — neeche Next me.
+Numbers (same load, same VM): 16 users batch-10 cold — Tokio 3947 rows/s vs old 8790 rows/s (cold-start difference). 32 users batch-100 warm — Tokio 11078 rows/s vs old 10784 rows/s, req p50 276ms vs 271ms, p99 661ms vs 825ms — equal, Tokio p99 slightly better. Handshake Tokio 10ms vs old 1ms — TLS async scheduling, tuning remaining.
+Soak (VM): 1 min PASS 20 rounds growth 0MB, 5 min PASS 139 rounds growth 0MB, 10 min PASS 294 rounds growth 1MB. 30 min stopped by user, skip.
+To go faster: batch B-tree leaf-latch (1 leaf lock me 100 rows), WAL group-commit, Tokio worker + vectored write, DB worker pool — neeche Next me.
 
 ## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
 
@@ -381,7 +381,7 @@ Batch B-tree: `insert_batch_logged` (cc6fd13) + `put_batch_pre_locked` (a2ed872)
 Perf (4-core, release, InsertMany Async batch-500, 80k rows): 75k-126k rows/sec run-to-run variance, median ~100k. Single-row Async 42,624 vs Sync 4,158. Do not quote one number as final, soak after. [SUPERSEDED by 2026-12-02 evening below - 130k-192k range]
 Axum/Tokio: DB core sync/blocking, Axum handlers use `spawn_blocking`, do not mix Tokio loop with WAL fsync.
 Clippy: workspace clean (4d3feb9).
-Next: persistent soak (soak_test.sh = ek hi process, I/U/D mix, RSS slope, lost/phantom verify) + data-safety (crash-replay, checksum, duplicate/rollback) - see docs/PILOT.md.
+Next: persistent soak (soak_test.sh = single process, I/U/D mix, RSS slope, lost/phantom verify) + data-safety (crash-replay, checksum, duplicate/rollback) - see docs/PILOT.md.
 
 
 ## 2026-12-02 (evening) - InsertMany per-row restore + WAL A/B + flaky fix (da7fdf8)
@@ -389,5 +389,5 @@ Next: persistent soak (soak_test.sh = ek hi process, I/U/D mix, RSS slope, lost/
 Exec: `InsertMany` per-row path restored, `kvs` sort + batch all-shard lock dropped. `relieve_wal_pressure` per-64 restored on both paths (indexed `exec_insert` loop + `exec_insert_many_no_index`). `rollback_to_mark` unchanged, no data loss, atomicity preserved. Batch B-tree fns `insert_batch_logged` / `put_batch_pre_locked` kept but unused.
 Test: `axum_concurrency_stress` flaky 481 flushes for 480 commits - `relieve` / `close_session` / background fsync can add 1 extra flush outside commits. Assertion now allows `+workers` slack, gross over-flush still fails. Rerun x3 PASS, full workspace green.
 WAL A/B (same machine, idle): relieve ON 192k / 164k / 187k vs OFF 172k / 185k - same range, WAL NOT bottleneck. Keep relieve ON for WAL pressure safety. Earlier 97k was machine load / throttling, not code.
-Soak: 60s + 300s RSS PASS + 6h persistent PASS (21600s, 1 process, I/U/D mix, rows=188731 checked=283095 lost=0 phantom=0, peak 572MB - vacuum nahi chala isliye MVCC जमा hua, next soak me vacuum jodna hai).
+Soak: 60s + 300s RSS PASS + 6h persistent PASS (21600s, 1 process, I/U/D mix, rows=188731 checked=283095 lost=0 phantom=0, peak 572MB - vacuum did not run, so MVCC accumulated, vacuum to be added in next soak).
 Perf (4-core, release, 2026-12-02 evening, idle machine): Batch 130k, Sep-table 173k, Fast-users 91k (32 users batch-100, 320k rows, errs 0), Single-row Sync 4794/sec avg 209us (1 row = 1 fsync, durability cost), Single-row Async 70961/sec avg 14us (group-commit coalesce), Raw batch 88k rows/sec, Raw auto 432us. Update: 2000 ops = 500 syncs (4x coalesce). Delete: 2000 ops = 2000 syncs, 30ms total. Quote range 130k-192k, not one number.
