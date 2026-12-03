@@ -1121,7 +1121,9 @@ impl BPlusTree {
             }
 
             // Step 2: Calculate byte delta ranges and append WAL records
-            let ranges = if type_changed {
+            // Free page (all zeros): delta suffices, FPI would log 4064 zero undo bytes.
+            let old_is_zero = old_payload.iter().all(|&b| b == 0);
+            let ranges = if type_changed && !old_is_zero {
                 vec![(0usize, PAGE_SIZE - PAGE_HEADER_SIZE)]
             } else {
                 Self::changed_ranges(&old_payload, &new_payload)
