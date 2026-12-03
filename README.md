@@ -348,7 +348,7 @@ Licensed under the Apache License, Version 2.0. See the [LICENSE](LICENSE) file 
 ## 2026-11-30 - Perf + MITRLY Status (superseded, see 2026-12-01 evening below - S8/S3/S4/S5 ab done hai)
 Perf: raw insert median 62k rows/sec (58k-65k range), durable 50k, full-scan p50 48.7ms - perf_bench 25000 rows, 50 scans, batch 250.
 Commits: 21551aa batched InsertMany, c779d05 put_pre_locked, 2ad429d lockbook cleanup, 460a455 roadmap docs, clippy clean.
-Soak: PASS 56 rounds 300s, peak RSS 45MB, growth 0MB - data safe, no leak.
+Soak: 6h no-vacuum PASS (peak 572MB) + 1h VACUUM PASS (3600s, VACUUM_SECS=60, rows=79450 checked=119175 lost=0 phantom=0, peak 20MB growth 16MB - vacuum ne MVCC fix kiya).
 Clippy: workspace clean, duplicate-PK InsertMany test PASS.
 MITRLY: MUST core ready - M1 256 KiB inline + 128 MiB streaming BLOB, M2 per-request sessions, M3 unique TEXT many NULL, M7 InsertMany, M8 crash recovery. Baki: S8 UPSERT D1 in-progress, S3 partial unique nahi, S4 composite secondary confirm karna hai, S5 FK app-enforced, M10 70+ tables boot cost check baki.
 
