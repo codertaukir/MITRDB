@@ -788,11 +788,7 @@ impl Table<'_> {
             let in_explicit_txn = self.server.session_has_active_txn(self.session_id);
             match self.insert(&full) {
                 Ok(n) => return Ok((next, n)),
-                Err(e)
-                    if !in_explicit_txn
-                        && (e.to_string().contains("Duplicate primary key")
-                            || seq_retryable(&e)) =>
-                {
+                Err(e) if !in_explicit_txn && insert_auto_retryable(&e) => {
                     need_scan = true;
                     continue;
                 }
@@ -820,6 +816,18 @@ fn auto_table_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
 fn seq_retryable(e: &impl std::fmt::Display) -> bool {
     let m = e.to_string();
     m.contains("WRITE_CONFLICT") || m.contains("LOCK_TIMEOUT")
+}
+
+/// insert_auto retry: only when a new auto-id can fix it.
+/// Unique-index duplicate is deterministic: same unique key fails again with
+/// any new auto-id, so retrying 1000x only burns seq + fsync (was ~20s).
+/// PK collision + table-lock timeout/deadlock stay retryable.
+fn insert_auto_retryable(e: &impl std::fmt::Display) -> bool {
+    let m = e.to_string();
+    if m.contains("Duplicate key violates unique index") || m.contains("Duplicate key in batch") {
+        return false;
+    }
+    m.contains("Duplicate primary key") || seq_retryable(e)
 }
 
 /// Small backoff for the hot auto-id counter row: yield first, then short capped sleeps.
