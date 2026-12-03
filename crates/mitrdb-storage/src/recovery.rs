@@ -171,7 +171,7 @@ impl RecoveryManager {
         for r in &records {
             if (r.record_type == LogRecordType::Update || r.record_type == LogRecordType::Clr)
                 && r.offset as usize == PAGE_HEADER_SIZE
-                && r.redo_data.len() == PAGE_SIZE - PAGE_HEADER_SIZE
+                && !r.redo_data.is_empty()
                 && matches!(
                     r.redo_data.first().copied(),
                     Some(NODE_KIND_LEAF | NODE_KIND_INTERNAL | NODE_KIND_FREE | NODE_KIND_OVERFLOW)
@@ -225,7 +225,7 @@ impl RecoveryManager {
                         }
                         self.bpm.update_page_data(r.page_id, |p| {
                             p.data[offset..offset + len].copy_from_slice(&r.redo_data);
-                            if offset == PAGE_HEADER_SIZE && len == PAGE_SIZE - PAGE_HEADER_SIZE {
+                            if offset == PAGE_HEADER_SIZE && len > 0 {
                                 match r.redo_data[0] {
                                     NODE_KIND_LEAF => {
                                         p.set_page_type(PAGE_TYPE_BTREE_LEAF);
@@ -311,7 +311,7 @@ impl RecoveryManager {
 
                     let mut undo_payload = rec.undo_data.clone();
                     let is_full_btree_payload = offset == PAGE_HEADER_SIZE
-                        && len == PAGE_SIZE - PAGE_HEADER_SIZE
+                        && len > 0
                         && matches!(
                             rec.redo_data.first().copied(),
                             Some(
@@ -379,15 +379,15 @@ impl RecoveryManager {
                                     NODE_KIND_FREE => {
                                         let kind = rec.redo_data.first().copied();
                                         if offset == PAGE_HEADER_SIZE
-                                            && len == PAGE_SIZE - PAGE_HEADER_SIZE
                                             && kind == Some(NODE_KIND_OVERFLOW)
                                         {
+                                            let mut redo_full = rec.redo_data.clone();
+                                            redo_full.resize(len, 0);
                                             p.data[offset..offset + len]
-                                                .copy_from_slice(&rec.redo_data);
+                                                .copy_from_slice(&redo_full);
                                             p.set_page_type(PAGE_TYPE_OVERFLOW);
                                             p.set_flags(0);
                                         } else if offset == PAGE_HEADER_SIZE
-                                            && len == PAGE_SIZE - PAGE_HEADER_SIZE
                                             && matches!(
                                                 kind,
                                                 Some(NODE_KIND_LEAF | NODE_KIND_INTERNAL)
@@ -397,8 +397,10 @@ impl RecoveryManager {
                                                 rec.page_id,
                                                 PAGE_TYPE_BTREE_LEAF,
                                             );
+                                            let mut redo_full = rec.redo_data.clone();
+                                            redo_full.resize(len, 0);
                                             tmp.data[offset..offset + len]
-                                                .copy_from_slice(&rec.redo_data);
+                                                .copy_from_slice(&redo_full);
                                             if let Ok(mut empty_leaf) =
                                                 crate::btree::BTreeNode::from_page(&tmp)
                                             {
@@ -475,16 +477,18 @@ impl RecoveryManager {
                                     return keys;
                                 }
                                 if offset != PAGE_HEADER_SIZE
-                                    || buf.len() != PAGE_SIZE - PAGE_HEADER_SIZE
+                                    || buf.len() > PAGE_SIZE - PAGE_HEADER_SIZE
                                 {
                                     return Vec::new();
                                 }
                                 if buf.is_empty() || buf[0] != NODE_KIND_LEAF {
                                     return Vec::new();
                                 }
+                                let mut padded = buf.to_vec();
+                                padded.resize(PAGE_SIZE - PAGE_HEADER_SIZE, 0);
                                 let mut tmp =
                                     crate::page::Page::new_empty(rec.page_id, PAGE_TYPE_BTREE_LEAF);
-                                tmp.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(buf);
+                                tmp.data[PAGE_HEADER_SIZE..PAGE_SIZE].copy_from_slice(&padded);
                                 crate::btree::BTreeNode::from_page(&tmp)
                                     .map(|n| n.keys)
                                     .unwrap_or_default()
@@ -654,7 +658,7 @@ impl RecoveryManager {
 
                     let mut undo_payload = rec.undo_data.clone();
                     let is_full_btree_payload = offset == PAGE_HEADER_SIZE
-                        && len == PAGE_SIZE - PAGE_HEADER_SIZE
+                        && len > 0
                         && matches!(
                             rec.redo_data.first().copied(),
                             Some(

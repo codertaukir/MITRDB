@@ -760,8 +760,18 @@ impl BPlusTree {
                         debug_assert_eq!(new_payload.len(), new_payload_len);
                         let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
                         for (start, end) in ranges {
-                            let redo = Self::padded_slice(&new_payload, start, end);
-                            let undo = Self::padded_slice(&buf[..old_payload_len], start, end);
+                            let redo_end = end.min(new_payload_len);
+                            let redo = if redo_end > start {
+                                Self::padded_slice(&new_payload, start, redo_end)
+                            } else {
+                                Vec::new()
+                            };
+                            let undo_end = end.min(old_payload_len);
+                            let undo = if undo_end > start {
+                                Self::padded_slice(&buf[..old_payload_len], start, undo_end)
+                            } else {
+                                Vec::new()
+                            };
                             let offset = (PAGE_HEADER_SIZE + start) as u16;
                             match wal.append_record(LogRecord::new_update(
                                 0, txn_id, *prev_lsn, pid, offset, redo, undo,
@@ -866,8 +876,18 @@ impl BPlusTree {
                         debug_assert_eq!(new_payload.len(), new_payload_len);
                         let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
                         for (start, end) in ranges {
-                            let redo = Self::padded_slice(&new_payload, start, end);
-                            let undo = Self::padded_slice(&buf[..old_payload_len], start, end);
+                            let redo_end = end.min(new_payload_len);
+                            let redo = if redo_end > start {
+                                Self::padded_slice(&new_payload, start, redo_end)
+                            } else {
+                                Vec::new()
+                            };
+                            let undo_end = end.min(old_payload_len);
+                            let undo = if undo_end > start {
+                                Self::padded_slice(&buf[..old_payload_len], start, undo_end)
+                            } else {
+                                Vec::new()
+                            };
                             let offset = (PAGE_HEADER_SIZE + start) as u16;
                             match wal.append_record(LogRecord::new_update(
                                 0, txn_id, *prev_lsn, pid, offset, redo, undo,
@@ -1130,8 +1150,18 @@ impl BPlusTree {
 
             let mut lsn = *prev_lsn;
             for (start, end) in ranges {
-                let redo = Self::padded_slice(&new_payload, start, end);
-                let undo = Self::padded_slice(&old_payload, start, end);
+                let redo_end = end.min(new_len);
+                let redo = if redo_end > start {
+                    Self::padded_slice(&new_payload, start, redo_end)
+                } else {
+                    Vec::new()
+                };
+                let undo_end = end.min(old_payload.len());
+                let undo = if undo_end > start {
+                    Self::padded_slice(&old_payload, start, undo_end)
+                } else {
+                    Vec::new()
+                };
                 let offset = u16::try_from(PAGE_HEADER_SIZE + start).map_err(|_| {
                     Error::PageCorrupted("WAL record offset out of range".to_string())
                 })?;
