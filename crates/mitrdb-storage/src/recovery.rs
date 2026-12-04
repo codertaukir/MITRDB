@@ -132,6 +132,16 @@ impl RecoveryManager {
                     );
                     dirty_pages.entry(r.page_id).or_insert(r.lsn);
                 }
+                LogRecordType::Logical => {
+                    // Logical key record: tracks txn for undo, no page bytes to redo.
+                    active_txns.insert(
+                        r.txn_id,
+                        ActiveTxnEntry {
+                            last_lsn: r.lsn,
+                            undo_next_lsn: r.lsn,
+                        },
+                    );
+                }
                 LogRecordType::Clr => {
                     active_txns.insert(
                         r.txn_id,
@@ -530,6 +540,33 @@ impl RecoveryManager {
                         );
                     }
                 }
+                LogRecordType::Logical => {
+                    // Logical undo: uncommitted leaf key added by this txn, collect for
+                    // Server::open logical delete. No physical bytes to undo.
+                    if !rec.redo_data.is_empty() {
+                        uncommitted_leaf_keys.push((max_txn, rec.redo_data.clone()));
+                    }
+                    GLOBAL_METRICS.record_recovery_undo();
+                    undone_count += 1;
+                    if rec.prev_lsn == INVALID_LSN {
+                        let abort_lsn = self.wal_manager.append_record(LogRecord::new_abort(
+                            0,
+                            max_txn,
+                            entry.last_lsn,
+                        ))?;
+                        self.wal_manager.flush_up_to(abort_lsn)?;
+                        active_txns.remove(&max_txn);
+                        aborted_txns.insert(max_txn);
+                    } else {
+                        active_txns.insert(
+                            max_txn,
+                            ActiveTxnEntry {
+                                last_lsn: entry.last_lsn,
+                                undo_next_lsn: rec.prev_lsn,
+                            },
+                        );
+                    }
+                }
                 LogRecordType::Clr => {
                     if rec.undo_next_lsn != INVALID_LSN {
                         active_txns.insert(
@@ -603,7 +640,7 @@ impl RecoveryManager {
                 continue;
             }
             match r.record_type {
-                LogRecordType::Begin | LogRecordType::Update => {
+                LogRecordType::Begin | LogRecordType::Update | LogRecordType::Logical => {
                     entry_opt = Some(ActiveTxnEntry {
                         last_lsn: r.lsn,
                         undo_next_lsn: r.lsn,
@@ -646,6 +683,12 @@ impl RecoveryManager {
             };
 
             match rec.record_type {
+                LogRecordType::Logical => {
+                    // Logical key: no physical bytes. Just advance to prev_lsn.
+                    // No CLR - logical undo is idempotent via Server::open delete.
+                    undone_count += 1;
+                    entry.undo_next_lsn = rec.prev_lsn;
+                }
                 LogRecordType::Update => {
                     let offset = rec.offset as usize;
                     let len = rec.undo_data.len();

@@ -77,9 +77,11 @@ fn wal_golden_insert_500x100b() {
     }
     let delta = wal_bytes(&wal) - before;
     assert!(delta > 0, "WAL must grow on insert");
+    // Logical: ~50B/insert for crash recovery (key record per insert).
+    // Baseline 180940 = 155772 delta + 25168 Logical. Threshold keeps blowup check.
     assert!(
-        delta < 180_000,
-        "INSERT WAL blowup: delta={} threshold=180000 baseline=155772",
+        delta < 210_000,
+        "INSERT WAL blowup: delta={} threshold=210000 baseline=180940",
         delta
     );
     let _ = std::fs::remove_dir_all(dir);

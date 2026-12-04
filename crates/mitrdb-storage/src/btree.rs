@@ -973,6 +973,27 @@ impl BPlusTree {
                 }
             }
 
+            if let Some(ref wal) = self.wal
+                && txn_id != 0
+            {
+                match wal.append_record(LogRecord::new_logical(
+                    0,
+                    txn_id,
+                    *prev_lsn,
+                    pid,
+                    key.to_vec(),
+                )) {
+                    Ok(lsn) => {
+                        *prev_lsn = lsn;
+                        new_lsn = Some(lsn);
+                    }
+                    Err(e) => {
+                        wal_err = Some(e);
+                        return Ok(());
+                    }
+                }
+            }
+
             buf[16..18].copy_from_slice(&(new_key_cnt as u16).to_le_bytes());
             buf.copy_within(ipos..old_payload_len, ipos + new_entry_len);
             buf[ipos..ipos + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
@@ -1101,20 +1122,30 @@ impl BPlusTree {
             node.encode_payload_into(&mut new_payload)?;
             let new_len = node.encoded_size().min(PAGE_SIZE - PAGE_HEADER_SIZE);
             new_payload.truncate(new_len);
-
             // Step 1: Inspect page in-place (read-only, no dirty bit, zero page clone)
-            let (old_payload, type_changed) = self.bpm.with_page(node.page_id, |page| {
-                let page_body = &page.data[PAGE_HEADER_SIZE..PAGE_SIZE];
-                let old_len = Self::get_page_payload_len(page_body);
-                let type_changed =
-                    page.page_type() != target_ptype || wal.needs_full_page_image(page.page_lsn());
-                let old_data = if type_changed {
-                    page_body.to_vec()
-                } else {
-                    page_body[..old_len].to_vec()
-                };
-                Ok((old_data, type_changed))
-            })?;
+            // Single with_page: old_payload + old_keys from same snapshot.
+            // Second with_page would be a second pin + TOCTOU vs delta's old_payload.
+            let (old_payload, type_changed, old_keys_for_logical) =
+                self.bpm.with_page(node.page_id, |page| {
+                    let page_body = &page.data[PAGE_HEADER_SIZE..PAGE_SIZE];
+                    let old_len = Self::get_page_payload_len(page_body);
+                    let type_changed = page.page_type() != target_ptype
+                        || wal.needs_full_page_image(page.page_lsn());
+                    let old_data = if type_changed {
+                        page_body.to_vec()
+                    } else {
+                        page_body[..old_len].to_vec()
+                    };
+                    // Old leaf keys for logical WAL, same snapshot as delta.
+                    let old_keys = if node.is_leaf {
+                        crate::btree::BTreeNode::from_page(page)
+                            .map(|n| n.keys)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((old_data, type_changed, old_keys))
+                })?;
 
             if type_changed {
                 new_payload.resize(PAGE_SIZE - PAGE_HEADER_SIZE, 0);
@@ -1177,6 +1208,26 @@ impl BPlusTree {
                     undo,
                 ))?;
                 *prev_lsn = lsn;
+            }
+
+            // Logical key records: one per added leaf key, so crash recovery can
+            // logically delete it even when physical delta undo is skipped as stale.
+            // Keeps delta WAL fast (small), adds only key bytes per insert.
+            if node.is_leaf && !old_is_zero {
+                for added in node
+                    .keys
+                    .iter()
+                    .filter(|k| !old_keys_for_logical.contains(k))
+                {
+                    lsn = wal.append_record(LogRecord::new_logical(
+                        0,
+                        txn_id,
+                        *prev_lsn,
+                        node.page_id,
+                        added.clone(),
+                    ))?;
+                    *prev_lsn = lsn;
+                }
             }
 
             // Step 3: Single atomic mutation applying payload + LSN stamp + checksum

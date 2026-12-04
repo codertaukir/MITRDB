@@ -157,6 +157,7 @@ pub enum LogRecordType {
     Abort = 4,
     Clr = 5,
     Checkpoint = 6,
+    Logical = 7,
 }
 
 impl LogRecordType {
@@ -168,6 +169,7 @@ impl LogRecordType {
             4 => Ok(LogRecordType::Abort),
             5 => Ok(LogRecordType::Clr),
             6 => Ok(LogRecordType::Checkpoint),
+            7 => Ok(LogRecordType::Logical),
             _ => Err(Error::WalCorrupted(format!(
                 "Unknown log record type: {}",
                 val
@@ -223,6 +225,26 @@ impl LogRecord {
             undo_next_lsn: INVALID_LSN,
             redo_data: redo,
             undo_data: undo,
+        }
+    }
+
+    pub fn new_logical(
+        lsn: Lsn,
+        txn_id: TxnId,
+        prev_lsn: Lsn,
+        page_id: PageId,
+        key: Vec<u8>,
+    ) -> Self {
+        LogRecord {
+            lsn,
+            prev_lsn,
+            txn_id,
+            record_type: LogRecordType::Logical,
+            page_id,
+            offset: 0,
+            undo_next_lsn: INVALID_LSN,
+            redo_data: key,
+            undo_data: Vec::new(),
         }
     }
 
@@ -632,7 +654,10 @@ impl WalInner {
             }
 
             match record.record_type {
-                LogRecordType::Begin | LogRecordType::Update | LogRecordType::Clr => {
+                LogRecordType::Begin
+                | LogRecordType::Update
+                | LogRecordType::Clr
+                | LogRecordType::Logical => {
                     let entry = self
                         .txn_trackers
                         .entry(record.txn_id)
