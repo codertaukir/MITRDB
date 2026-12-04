@@ -2972,6 +2972,102 @@ impl TxnManager {
     fn commit_with_durability(&self, txn_id: TxnId, is_async: bool) -> Result<u64> {
         let profiling = mitrdb_observe::profiling_enabled();
         let commit_started = profiling.then(std::time::Instant::now);
+        // Fast path: ReadCommitted / Snapshot ko Serializable validation nahi chahiye,
+        // isliye sirf apna txn shard lock karo. lock_all_txn_shards() har commit pe
+        // 64 lock pakadta tha, wahi serialize karta tha.
+        {
+            let peek_iso = {
+                let g = self.txn_shard(txn_id).lock();
+                let c = g.get(&txn_id).ok_or_else(|| {
+                    Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
+                })?;
+                c.isolation
+            };
+            if peek_iso != IsolationLevel::Serializable {
+                let txn_lock_started = std::time::Instant::now();
+                let hold_started = std::time::Instant::now();
+                let (has_writes, last_lsn) = {
+                    let mut g = self.txn_shard(txn_id).lock();
+                    GLOBAL_METRICS.record_txn_mutex_wait_ns(
+                        txn_lock_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                    let ctx = g.get_mut(&txn_id).ok_or_else(|| {
+                        Error::TransactionError(format!("Unknown transaction ID {}", txn_id))
+                    })?;
+                    if ctx.state != TxnState::Active {
+                        return Err(Error::TransactionError(format!(
+                            "Cannot commit non-active transaction {}",
+                            txn_id
+                        )));
+                    }
+                    let hw = !ctx.write_set.is_empty();
+                    let llsn = ctx.last_lsn;
+                    ctx.state = TxnState::Committing;
+                    GLOBAL_METRICS.record_txn_commit_lock_hold_ns(
+                        hold_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
+                    (hw, llsn)
+                };
+                let commit_lsn = if let Some(ref wal) = self.wal {
+                    let lsn = match wal.append_record(LogRecord::new_commit(0, txn_id, last_lsn)) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            #[allow(clippy::collapsible_if)]
+                            if let Some(ctx) = self.txn_shard(txn_id).lock().get_mut(&txn_id) {
+                                if ctx.state == TxnState::Committing && !ctx.commit_poisoned {
+                                    ctx.state = TxnState::Active;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let mut flush_res = if has_writes {
+                        if is_async {
+                            wal.flush_up_to_written(lsn)
+                        } else {
+                            wal.flush_up_to(lsn)
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    if flush_res.is_err() {
+                        for attempt in 0..5u32 {
+                            std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+                            flush_res = if is_async {
+                                wal.flush_up_to_written(lsn)
+                            } else {
+                                wal.flush_up_to(lsn)
+                            };
+                            if flush_res.is_ok() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Err(err) = flush_res {
+                        let durable_lsn = if is_async {
+                            wal.written_lsn()
+                        } else {
+                            wal.flushed_lsn()
+                        };
+                        if durable_lsn < lsn {
+                            if let Some(ctx) = self.txn_shard(txn_id).lock().get_mut(&txn_id) {
+                                ctx.commit_poisoned = true;
+                                ctx.poisoned_commit_lsn = Some(lsn);
+                                self.poisoned_commits.fetch_add(1, Ordering::SeqCst);
+                            }
+                            return Err(Error::TransactionError(format!(
+                                "Transaction {} commit is poisoned after WAL flush failure; restart/crash recovery required to resolve in-doubt state: {}",
+                                txn_id, err
+                            )));
+                        }
+                    }
+                    Some(lsn)
+                } else {
+                    None
+                };
+                return self.finish_commit(txn_id, commit_lsn, commit_started);
+            }
+        }
         let needs_mvcc = {
             let peek = self.txn_shard(txn_id).lock();
             let ctx = peek.get(&txn_id).ok_or_else(|| {
