@@ -3,6 +3,18 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 
+/// GLOBAL_METRICS process-global hai, isliye is file ke dono test parallel me
+/// chalenge to ek dusre ka wal_flushes delta pollute kar denge.
+/// Guard pura test hold karta hai, taaki metrics_snapshot clean rahe.
+/// Poison-safe: ek test panic kare to dusra phir bhi chal sake.
+static TEST_SERIAL_GUARD: Mutex<()> = Mutex::new(());
+
+fn serial_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SERIAL_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 struct SessionPool {
     server: Arc<Server>,
     idle: Mutex<VecDeque<SessionId>>,
@@ -55,6 +67,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn axum_style_pooled_sessions_parameterized_joins_pagination_and_overflow() {
+    let _serial = serial_test_guard();
     let dir = temp_dir("axum_stress");
     let (srv, _) = Server::open(dir.join("t.db"), dir.join("t.wal"), 512).unwrap();
     let srv = Arc::new(srv);
@@ -202,6 +215,7 @@ fn axum_style_pooled_sessions_parameterized_joins_pagination_and_overflow() {
 
 #[test]
 fn serializable_isolation_under_concurrent_session_contention() {
+    let _serial = serial_test_guard();
     let dir = temp_dir("axum_serializable");
     let (srv, _) = Server::open(dir.join("t.db"), dir.join("t.wal"), 128).unwrap();
     let srv = Arc::new(srv);
