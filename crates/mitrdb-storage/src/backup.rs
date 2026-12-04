@@ -743,7 +743,10 @@ impl BackupManager {
                 let mut size_buf = [0u8; 4];
                 seg_file.read_exact(&mut size_buf)?;
                 let total_size = u32::from_le_bytes(size_buf) as usize;
-                if !(51..=131_121).contains(&total_size) || (total_size as u64) > remaining {
+                // WAL v2: min record is non-CLR empty (Begin/Commit): header 39 + CRC 4 = 43.
+                // CLR empty is 47 + 4 = 51. Max is CLR max: 47 + 65535 + 65535 + 4 = 131121.
+                // Old code used 51 as min, rejecting valid 43-byte Begin/Commit records.
+                if !(43..=131_121).contains(&total_size) || (total_size as u64) > remaining {
                     return Err(Error::BackupError(format!(
                         "Truncated or invalid WAL record size {} in backup segment '{}'",
                         total_size, seg.file_name
