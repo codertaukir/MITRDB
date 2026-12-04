@@ -377,6 +377,53 @@ impl LockManager {
         }
     }
 
+    /// Point-only batch ke liye sirf batch ke keys drain karo, pura shard nahi.
+    /// Cluster-ready: cluster me batch ek hi shard pe hoga, to sirf wahi shard ke
+    /// keys drain honge. Range batch ke liye full drain hi chahiye, kyunki range
+    /// kisi bhi point se takra sakta hai.
+    fn drain_fast_shards_for_keys(&self, state: &mut LockManagerState, keys: &[LockKey]) {
+        let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); LOCK_SHARDS];
+        for (i, k) in keys.iter().enumerate() {
+            if let LockKey::Key(skey) = k {
+                by_shard[lock_shard_idx(skey)].push(i);
+            }
+        }
+        for (idx, indices) in by_shard.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let mut shard = self.point_shards[idx].lock();
+            if shard.locks.is_empty() {
+                continue;
+            }
+            for &ki in indices {
+                let skey = match &keys[ki] {
+                    LockKey::Key(s) => s,
+                    _ => continue,
+                };
+                if let Some(owner) = shard.locks.remove(skey) {
+                    if let Some(v) = shard.by_txn.get_mut(&owner) {
+                        if let Some(pos) = v.iter().position(|x| x == skey) {
+                            v.swap_remove(pos);
+                        }
+                        if v.is_empty() {
+                            shard.by_txn.remove(&owner);
+                        }
+                    }
+                    let lkey = LockKey::Key(skey.clone());
+                    state.index_lock_key(&lkey);
+                    let entry = state
+                        .locks
+                        .entry(lkey.clone())
+                        .or_insert_with(LockEntry::new);
+                    entry.shared_holders.remove(&owner);
+                    entry.exclusive_holder = Some(owner);
+                    state.by_txn.entry(owner).or_default().insert(lkey);
+                }
+            }
+        }
+    }
+
     pub fn acquire_point_exclusive_sharded(
         &self,
         txn_id: TxnId,
@@ -534,7 +581,14 @@ impl LockManager {
         self.active_slow_locks.fetch_add(1, Ordering::AcqRel);
         let mutex_started = profiling.then(std::time::Instant::now);
         let mut state = self.state.lock();
-        self.drain_fast_shards_into_state(&mut state);
+        // Point-only batch: sirf batch ke keys drain karo, O(batch) not O(64 shards).
+        // Range batch: full drain, kyunki range kisi bhi point se takra sakta hai.
+        let point_only = effective_keys.iter().all(|k| matches!(k, LockKey::Key(_)));
+        if point_only {
+            self.drain_fast_shards_for_keys(&mut state, &effective_keys);
+        } else {
+            self.drain_fast_shards_into_state(&mut state);
+        }
         if let Some(started) = mutex_started {
             mitrdb_observe::record_profile_duration(
                 mitrdb_observe::ProfilePhase::LockMutexWait,
