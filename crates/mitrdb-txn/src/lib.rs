@@ -1845,16 +1845,7 @@ impl TxnManager {
                 || isolation == IsolationLevel::SnapshotIsolation)
                 && (isolation != IsolationLevel::SnapshotIsolation
                     || self.oracle_ts.load(Ordering::SeqCst) == read_ts)
-                && {
-                    let txns = self.lock_all_txn_shards();
-                    !txns.iter().any(|(id, ctx)| {
-                        (*id != txn_id
-                            && (ctx.state == TxnState::Active
-                                || ctx.state == TxnState::Committing
-                                || ctx.in_rollback))
-                            || (*id == txn_id && ctx.in_rollback)
-                    })
-                };
+                && !self.has_active_other_txn(txn_id);
             let mut raw_values: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
             let tree_metrics_before = profile_scan.then(|| GLOBAL_METRICS.snapshot());
             let tree_range_started = std::time::Instant::now();
@@ -1885,16 +1876,7 @@ impl TxnManager {
                 if chain_epoch_after == chain_epoch0
                     && (isolation != IsolationLevel::SnapshotIsolation || oracle_after == read_ts)
                 {
-                    let has_writer_after = {
-                        let txns = self.lock_all_txn_shards();
-                        txns.iter().any(|(id, ctx)| {
-                            (*id != txn_id
-                                && (ctx.state == TxnState::Active
-                                    || ctx.state == TxnState::Committing
-                                    || ctx.in_rollback))
-                                || (*id == txn_id && ctx.in_rollback)
-                        })
-                    };
+                    let has_writer_after = self.has_active_other_txn(txn_id);
                     if !has_writer_after {
                         {
                             let mut txns = self.txn_shard(txn_id).lock();
@@ -2028,23 +2010,24 @@ impl TxnManager {
 
                 let mvcc_chunk_started = std::time::Instant::now();
                 {
-                    let shards = self.lock_all_mvcc_shards();
-                    let txns = self.lock_all_txn_shards();
                     let chain_epoch_changed =
                         self.chain_epoch.load(Ordering::SeqCst) != chain_epoch0;
                     for key in key_batch {
                         skey_buf.clear();
                         skey_buf.extend_from_slice(&prefix);
                         skey_buf.extend_from_slice((*key).as_slice());
-                        if let Some(chain) =
-                            shards[lock_shard_idx(&skey_buf)].get(skey_buf.as_slice())
+                        let chain_opt = {
+                            let g = self.mvcc_shard(&skey_buf).lock();
+                            g.get(skey_buf.as_slice()).cloned()
+                        };
+                        if let Some(chain) = chain_opt
                             && !chain.is_empty()
                         {
                             let visible = chain
                                 .iter()
                                 .rev()
                                 .find(|ver| {
-                                    self.is_version_visible(txn_id, isolation, read_ts, ver, &txns)
+                                    self.is_version_visible_sharded(txn_id, isolation, read_ts, ver)
                                 })
                                 .and_then(|ver| ver.value.clone());
                             resolved.push((*key, visible, true));
@@ -2162,19 +2145,21 @@ impl TxnManager {
             let mut resolved: Vec<(Vec<u8>, Option<Vec<u8>>, bool)> =
                 Vec::with_capacity(key_batch.len());
             {
-                let shards = self.lock_all_mvcc_shards();
-                let txns = self.lock_all_txn_shards();
                 let chain_epoch_changed = self.chain_epoch.load(Ordering::SeqCst) != chain_epoch0;
                 for key in key_batch {
                     let skey = Self::scoped_key(tree, key.as_slice());
-                    if let Some(chain) = shards[lock_shard_idx(&skey)].get(&skey)
+                    let chain_opt = {
+                        let g = self.mvcc_shard(&skey).lock();
+                        g.get(&skey).cloned()
+                    };
+                    if let Some(chain) = chain_opt
                         && !chain.is_empty()
                     {
                         let visible = chain
                             .iter()
                             .rev()
                             .find(|ver| {
-                                self.is_version_visible(txn_id, isolation, read_ts, ver, &txns)
+                                self.is_version_visible_sharded(txn_id, isolation, read_ts, ver)
                             })
                             .and_then(|ver| ver.value.clone());
                         resolved.push((key.clone(), visible, true));
@@ -2197,6 +2182,70 @@ impl TxnManager {
             }
         }
         Ok(visible_entries)
+    }
+
+    fn has_active_other_txn(&self, txn_id: TxnId) -> bool {
+        for shard in self.txn_shards.iter() {
+            let g = shard.lock();
+            for (id, ctx) in g.iter() {
+                if (*id != txn_id
+                    && (ctx.state == TxnState::Active
+                        || ctx.state == TxnState::Committing
+                        || ctx.in_rollback))
+                    || (*id == txn_id && ctx.in_rollback)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_version_visible_sharded(
+        &self,
+        reader_txn: TxnId,
+        isolation: IsolationLevel,
+        read_ts: u64,
+        ver: &VersionedValue,
+    ) -> bool {
+        let created_visible = if ver.xmin == reader_txn || ver.xmin == 0 {
+            true
+        } else {
+            let g = self.txn_shard(ver.xmin).lock();
+            if let Some(creator) = g.get(&ver.xmin) {
+                match creator.state {
+                    TxnState::Committed { commit_ts } => match isolation {
+                        IsolationLevel::ReadCommitted => true,
+                        IsolationLevel::SnapshotIsolation | IsolationLevel::Serializable => {
+                            commit_ts <= read_ts
+                        }
+                    },
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        };
+        if !created_visible {
+            return false;
+        }
+        if let Some(xmax) = ver.xmax {
+            if xmax == reader_txn {
+                return false;
+            }
+            let g = self.txn_shard(xmax).lock();
+            if let Some(deleter) = g.get(&xmax)
+                && let TxnState::Committed { commit_ts } = deleter.state
+            {
+                return match isolation {
+                    IsolationLevel::ReadCommitted => false,
+                    IsolationLevel::SnapshotIsolation | IsolationLevel::Serializable => {
+                        commit_ts > read_ts
+                    }
+                };
+            }
+        }
+        true
     }
 
     fn is_version_visible(
