@@ -200,6 +200,9 @@ db.update::<User>().set(User::age, 31).filter(User::id.eq(id)).run()?;
 ```rust
 t.upsert(&[("id", val(1)), ("name", val("Asha"))], &["id"], &[("name", UpsertSet::Excluded("name".into()))])?;
 t.upsert_do_nothing(&[("id", val(1))], &["id"])?;
+// Literal SET also works (not only EXCLUDED): SET name = 'B2'
+// Unique (non-PK) conflict also works: ON CONFLICT (email) DO UPDATE SET name = 'B2'
+// where email has a UNIQUE index. See docs/LIMITATIONS.md UPSERT for full limits.
 db.table("users").add_check_in("status", &[val("active"), val("banned")])?;
 // ORM: #[col(check = "in ('active','banned')")] status: String,
 db.execute_sql("CREATE UNIQUE INDEX users_email_active ON users (email) WHERE revoked_at IS NULL")?;
@@ -297,6 +300,8 @@ Other measured points (1M rows, about 50 bytes per row, real disk): full scan 3.
 
 Reproduce with `./scripts/bench.sh` and the examples in `crates/mitrdb-server/examples`.
 
+Vacuum-insert 50k (Dec 4, after freelist batching, `vacuum_bench`): BufDiskAlloc 160us -> 21.6us, BufNewPage 184us -> 45us, SplitAlloc 191us -> 48us, rows 50000 correct. See Design notes Freelist batching for why the per-alloc save was removed safely.
+
 ## Verified checks
 
 Every item was run a small number of times on one machine; counts and exact scopes are listed. See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/PILOT.md](docs/PILOT.md).
@@ -329,6 +334,7 @@ Every item was run a small number of times on one machine; counts and exact scop
   first, so two writers never touch the same segment at once.
 - **Checksums.** Pages, WAL records, checkpoint metadata and backup files are all CRC32C
   protected, and corruption fails closed rather than being silently accepted.
+- **Freelist batching (DiskAlloc).** The freelist file (`.free`) is a cache, not the source of truth. The source of truth is the FREE flag in each page header in the DB file. Before this fix, every page allocation that reused a free page saved the whole freelist file: open tmp file + chmod + write + close + rename, 5 syscalls per alloc, about 160us per alloc. The fix removes the per-alloc save. The in-memory freelist is still updated on every alloc/free. Durability comes from `sync()`, which does `file.sync_all()` plus a durable freelist save (tmp + rename + file fsync + parent dir fsync). Crash safety: on `open_or_create`, every freelist entry is checked against its page header, a live page (FREE flag 0) is dropped from the freelist, so a stale freelist can never cause a live page to be reused. If the freelist file is missing or corrupt, it is rebuilt by scanning the DB file for pages with the FREE flag set. A freed page that is not yet in the freelist file is a space leak, not corruption, and is recovered when the freelist is rebuilt. Measured on vacuum_bench 50k rows (Dec 4): BufDiskAlloc 160us -> 21.6us, BufNewPage 184us -> 45us, SplitAlloc 191us -> 48us, rows 50000 correct after re-insert. File permission is set once at creation with `OpenOptions::mode(0o600)`, not with a chmod on every save.
 
 ## Roadmap
 
