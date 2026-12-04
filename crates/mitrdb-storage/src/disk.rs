@@ -283,6 +283,14 @@ impl DiskManager {
         *self.num_pages.lock().unwrap()
     }
 
+    /// Snapshot of current free page IDs. Used by BufferPool::new_page to iterate
+    /// free list (small) instead of scanning all resident pages (large).
+    /// Returns a copy under a short read lock; caller holds shards write locks,
+    /// so no lock-order inversion (free_pages read -> shards is never taken).
+    pub fn snapshot_free_pages(&self) -> Vec<PageId> {
+        self.free_pages.read().unwrap().clone()
+    }
+
     pub fn free_page_count(&self) -> usize {
         self.free_pages.read().unwrap().len()
     }
@@ -589,12 +597,24 @@ impl DiskManager {
         let mut num_pages = self.num_pages.lock().unwrap();
         let mut free_pages = self.free_pages.write().unwrap();
         let pending = self.pending_free_pages.lock().unwrap();
-        free_pages.retain(|&pid| pid > 0 && pid < *num_pages);
+        // Fix 2 (senior): Build pending set once O(P), not O(N*P) per candidate.
+        // Before: pending.values().any(|list| list.contains(pid)) per candidate = quadratic,
+        // held 3 locks during scan. After: HashSet O(1) lookup per candidate.
+        // Also: No retain() on every alloc (O(N) no-op scan). Validity checked in predicate.
+        // free_page() never inserts pid==0 or pid>=num_pages, so retain was dead work.
+        // Invalid pids from a stale freelist are skipped here and never reused.
+        let pending_set: std::collections::HashSet<PageId> = pending
+            .values()
+            .flat_map(|list| list.iter().copied())
+            .collect();
+        let num = *num_pages;
         if let Some(pos) = free_pages
             .iter()
-            .rposition(|pid| !pending.values().any(|list| list.contains(pid)) && can_reuse(*pid))
+            .rposition(|&pid| pid > 0 && pid < num && !pending_set.contains(&pid) && can_reuse(pid))
         {
-            let reused_id = free_pages.remove(pos);
+            // swap_remove O(1) instead of remove O(N) shift. free_pages is a set,
+            // order is not meaningful (rposition picks from end).
+            let reused_id = free_pages.swap_remove(pos);
             drop(pending);
             drop(num_pages);
             let page = Page::new_empty(reused_id, page_type);

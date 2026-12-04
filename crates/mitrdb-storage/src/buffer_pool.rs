@@ -394,16 +394,20 @@ impl BufferPoolManager {
 
             self.process_deferred_free_txns_locked(&mut deferred_txns, &mut shards, None)?;
 
-            let mut resident_pids: Vec<(PageId, usize)> = Vec::new();
-            for s in shards.iter() {
-                for (&pid, &idx) in s.iter() {
-                    resident_pids.push((pid, idx));
-                }
-            }
-            for (pid, idx) in resident_pids {
-                if !self.disk_manager.is_page_free(pid) {
+            // Fix 1 (senior): Iterate free list (small) not resident (large).
+            // Before: O(resident) scan + is_page_free (free_pages.read + Vec::contains O(free))
+            // per resident = O(resident*free), 500 lock acquisitions per alloc.
+            // Micro-benchmark: Gap (BufNewPage-DiskAlloc) 15us @5k -> 133us @50k -> 279us @100k.
+            // After: Snapshot free list once, O(free) HashMap lookups O(1) each.
+            // Semantics preserved: same per-pid handling, same lock order
+            // (shards write held, free_pages via snapshot + unmark which takes its own lock).
+            // If free list empty (common after vacuum), skip entirely.
+            let free_snapshot = self.disk_manager.snapshot_free_pages();
+            for pid in free_snapshot {
+                let shard_idx = shard_of(pid);
+                let Some(&idx) = shards[shard_idx].get(&pid) else {
                     continue;
-                }
+                };
                 let mut frame = self.frames[idx].write().unwrap();
                 if frame.pin_count.load(Ordering::Acquire) > 0 {
                     self.disk_manager.unmark_page_free(pid);
@@ -422,10 +426,10 @@ impl BufferPoolManager {
                     frame.pin_count.store(0, Ordering::Release);
                     frame.is_dirty.store(false, Ordering::Release);
                     frame.ref_bit.store(false, Ordering::Release);
+                    drop(frame);
                     shards[shard_of(pid)].remove(&pid);
                 }
             }
-
             let victim_started = mitrdb_observe::profiling_enabled().then(std::time::Instant::now);
             let victim_idx = match self.free_frames.lock().unwrap().pop() {
                 Some(idx) => idx,
