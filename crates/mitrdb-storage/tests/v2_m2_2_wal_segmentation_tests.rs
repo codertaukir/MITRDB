@@ -258,10 +258,14 @@ fn test_checkpoint_reclaims_obsolete_segments_and_retains_active_txn_segments() 
             wal.commit(tid, l2).unwrap();
         }
         assert!(wal.active_segment_id() >= 2);
-        let active_seg_at_begin = wal.active_segment_id();
 
         let l_act_begin = wal.append_record(LogRecord::new_begin(0, 50)).unwrap();
         active_begin_lsn = l_act_begin;
+        // Fix: Segment containing begin, not segment before begin. WAL rotates BEFORE
+        // write if record doesn't fit (planned + rec_len > max). After WAL v2 header
+        // 39B, begin no longer fits in seg 2, lands in seg 3. Checkpoint must retain
+        // segment containing min_recovery_lsn, i.e. segment AFTER begin append.
+        let active_seg_at_begin = wal.active_segment_id();
         let l_act_upd = wal
             .append_record(LogRecord::new_update(
                 0,
