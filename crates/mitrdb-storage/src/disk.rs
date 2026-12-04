@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 
 use mitrdb_common::{Error, Lsn, MAGIC_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageId, Result, TxnId};
@@ -129,8 +129,8 @@ impl DiskManager {
                 .write(true)
                 .create(true)
                 .truncate(true)
+                .mode(0o600)
                 .open(&tmp_path)?;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
             file.write_all(&buf)?;
         }
         std::fs::rename(&tmp_path, freelist_path)?;
@@ -634,7 +634,9 @@ impl DiskManager {
             }
             self.record_backup_dirty_page(reused_id);
             drop(file);
-            let _ = self.save_freelist_locked(&free_pages);
+            // Freelist file is a cache: page header FREE flag is authoritative,
+            // open_or_create drops stale entries, sync() saves it durably.
+            // Per-alloc save is 5 syscalls on the hot path, so batch it.
             GLOBAL_METRICS.record_write();
             return Ok((reused_id, page));
         }
