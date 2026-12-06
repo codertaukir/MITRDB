@@ -700,6 +700,42 @@ impl Table<'_> {
         self.insert_many(rows)
     }
 
+    /// Owned batch insert: takes Vec by value, no per-row clone.
+    /// Use from chat hot path, where caller already built Vec.
+    pub fn insert_many_owned(&self, rows: Vec<Vec<Value>>) -> Result<usize> {
+        self.check_name()?;
+        let schema = self
+            .server
+            .get_table_schema(&self.name)?
+            .ok_or_else(|| bad(format!("table '{}' not found", self.name)))?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let _fk_guard = self.fk_guard(false)?;
+        for values in rows.iter() {
+            if values.len() != schema.columns.len() {
+                return Err(bad("insert_many: row len != columns".to_string()));
+            }
+            for (col, v) in schema.columns.iter().zip(values.iter()) {
+                check_value(&self.name, col, v)?;
+            }
+            self.check_fks(&names, values)?;
+            self.check_checks(&names, values)?;
+        }
+        let n = rows.len();
+        match self.exec_plan(PhysicalPlan::InsertMany { schema, rows })? {
+            ExecutionResult::Affected(m) => Ok(m),
+            _ => Ok(n),
+        }
+    }
+
+    /// Owned async batch: same as insert_many_owned + commit_async.
+    pub fn insert_many_async_owned(&self, rows: Vec<Vec<Value>>) -> Result<usize> {
+        let _async = mitrdb_exec::ForceAsyncCommit::new();
+        self.insert_many_owned(rows)
+    }
+
     /// Insert with auto-increment int primary key (max(pk)+1). Returns (id, affected).
     /// Retries if a concurrent insert grabbed the same id.
     pub fn insert_auto(&self, pk: &str, row: &[(&str, Value)]) -> Result<(i64, usize)> {
