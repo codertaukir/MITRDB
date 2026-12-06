@@ -50,7 +50,7 @@ pub enum LockKey {
     Table(u32),
     Page(PageId),
     Record(PageId, u16),
-    Key(Vec<u8>),
+    Key(Arc<[u8]>),
     Range {
         tree_prefix: [u8; 8],
         range: KeyRange,
@@ -333,8 +333,8 @@ fn lock_shard_idx(skey: &[u8]) -> usize {
 
 #[derive(Default)]
 struct PointLockShard {
-    locks: HashMap<Vec<u8>, TxnId>,
-    by_txn: HashMap<TxnId, Vec<Vec<u8>>>,
+    locks: HashMap<Arc<[u8]>, TxnId>,
+    by_txn: HashMap<TxnId, Vec<Arc<[u8]>>>,
 }
 
 pub struct LockManager {
@@ -410,7 +410,7 @@ impl LockManager {
                             shard.by_txn.remove(&owner);
                         }
                     }
-                    let lkey = LockKey::Key(skey.clone());
+                    let lkey = LockKey::Key(Arc::clone(skey));
                     state.index_lock_key(&lkey);
                     let entry = state
                         .locks
@@ -444,8 +444,8 @@ impl LockManager {
                 match shard.locks.get(skey) {
                     None => {
                         let book_started = profiling.then(std::time::Instant::now);
-                        let owned = skey.to_vec();
-                        shard.locks.insert(owned.clone(), txn_id);
+                        let owned: Arc<[u8]> = Arc::from(skey);
+                        shard.locks.insert(Arc::clone(&owned), txn_id);
                         shard.by_txn.entry(txn_id).or_default().push(owned);
                         if let Some(started) = book_started {
                             mitrdb_observe::record_profile_duration(
@@ -466,7 +466,7 @@ impl LockManager {
         self.active_slow_locks.fetch_add(1, Ordering::AcqRel);
         let delta = self.acquire_batch_with_rollback(
             txn_id,
-            std::slice::from_ref(&LockKey::Key(skey.to_vec())),
+            std::slice::from_ref(&LockKey::Key(Arc::from(skey))),
             LockMode::Exclusive,
         )?;
         Ok(Some(delta))
@@ -1749,7 +1749,7 @@ impl TxnManager {
         key: &[u8],
         skey: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let lock_key = LockKey::Key(skey.to_vec());
+        let lock_key = LockKey::Key(Arc::from(skey));
 
         // Agar koi writer is key par exclusive lock hold kar raha hai,
         // toh short yield karke wait karein taaki uncommitted B-Tree mutation leak na ho.
@@ -1792,7 +1792,7 @@ impl TxnManager {
         let lock_delta = if isolation == IsolationLevel::Serializable {
             self.lock_manager.acquire_with_rollback(
                 txn_id,
-                LockKey::Key(skey.clone()),
+                LockKey::Key(Arc::from(skey.as_slice())),
                 LockMode::Shared,
             )?
         } else {
@@ -2009,7 +2009,7 @@ impl TxnManager {
                             range: first_nk,
                         });
                     }
-                    decomposed.push(LockKey::Key(Self::scoped_key(tree, keys_vec[0])));
+                    decomposed.push(LockKey::Key(Arc::from(Self::scoped_key(tree, keys_vec[0]))));
 
                     for w in keys_vec.windows(2) {
                         let nk = KeyRange::new(
@@ -2022,7 +2022,7 @@ impl TxnManager {
                                 range: nk,
                             });
                         }
-                        decomposed.push(LockKey::Key(Self::scoped_key(tree, w[1])));
+                        decomposed.push(LockKey::Key(Arc::from(Self::scoped_key(tree, w[1]))));
                     }
 
                     let last_key = *keys_vec.last().unwrap();
@@ -2383,7 +2383,7 @@ impl TxnManager {
         key: &[u8],
     ) -> Result<()> {
         let _ = self.ensure_active_txn_info(txn_id)?;
-        let lock_key = LockKey::Key(Self::scoped_key(tree, key));
+        let lock_key = LockKey::Key(Arc::from(Self::scoped_key(tree, key)));
         self.lock_manager.acquire_batch(
             txn_id,
             std::slice::from_ref(&lock_key),
@@ -2403,7 +2403,7 @@ impl TxnManager {
         let _ = self.ensure_active_txn_info(txn_id)?;
         let lock_keys: Vec<LockKey> = targets
             .iter()
-            .map(|(tree, k)| LockKey::Key(Self::scoped_key(tree, k)))
+            .map(|(tree, k)| LockKey::Key(Arc::from(Self::scoped_key(tree, k))))
             .collect();
         self.lock_manager
             .acquire_batch(txn_id, &lock_keys, LockMode::Exclusive)
@@ -2731,7 +2731,7 @@ impl TxnManager {
         let skey = Self::scoped_key(tree, key);
         let lock_delta = self.lock_manager.acquire_with_rollback(
             txn_id,
-            LockKey::Key(skey.clone()),
+            LockKey::Key(Arc::from(skey.as_slice())),
             LockMode::Exclusive,
         )?;
 
@@ -2778,7 +2778,7 @@ impl TxnManager {
             let skey = Self::scoped_key(tree, k);
             let lock_delta = self.lock_manager.acquire_with_rollback(
                 txn_id,
-                LockKey::Key(skey.clone()),
+                LockKey::Key(Arc::from(skey.as_slice())),
                 LockMode::Exclusive,
             )?;
             let visible =
@@ -3056,8 +3056,8 @@ impl TxnManager {
             } else {
                 let idx = lock_shard_idx(&skey);
                 let mut sh = self.lock_manager.point_shards[idx].lock();
-                if sh.locks.get(&skey) == Some(&txn_id) {
-                    sh.locks.remove(&skey);
+                if sh.locks.get(skey.as_slice()) == Some(&txn_id) {
+                    sh.locks.remove(skey.as_slice());
                 }
             }
         }
