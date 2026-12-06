@@ -545,6 +545,20 @@ impl BPlusTree {
         *self.root_page_id.read()
     }
 
+    /// All leaf page ids of this tree, left-to-right via next-leaf chain.
+    /// Used by Server::open to route a Logical WAL record (which carries the
+    /// leaf page_id it touched) to its owning tree without a WAL format change.
+    pub fn collect_leaf_page_ids(&self) -> Result<Vec<PageId>> {
+        let root = *self.root_page_id.read();
+        let mut leaf = self.find_leftmost_leaf(root)?;
+        let mut out = vec![leaf.page_id];
+        while leaf.next_leaf_page_id != INVALID_PAGE_ID {
+            leaf = self.read_node(leaf.next_leaf_page_id)?;
+            out.push(leaf.page_id);
+        }
+        Ok(out)
+    }
+
     pub fn set_root_page_id(&self, root_page_id: PageId) {
         *self.root_page_id.write() = root_page_id;
         // Root changed from outside: any cached leaf may no longer belong here.
@@ -785,6 +799,40 @@ impl BPlusTree {
                                     return Ok(());
                                 }
                             }
+                        }
+                    }
+                }
+
+                if let Some(ref wal) = self.wal
+                    && txn_id != 0
+                {
+                    // UPDATE: store delta, not full 500B tuple. Full only if no saving.
+                    let rec = match Self::delta_encode(&old_val, value) {
+                        Some(delta) => LogRecord::new_logical_restore_delta(
+                            0,
+                            txn_id,
+                            *prev_lsn,
+                            pid,
+                            key.to_vec(),
+                            delta,
+                        ),
+                        None => LogRecord::new_logical_restore(
+                            0,
+                            txn_id,
+                            *prev_lsn,
+                            pid,
+                            key.to_vec(),
+                            old_val.clone(),
+                        ),
+                    };
+                    match wal.append_record(rec) {
+                        Ok(lsn) => {
+                            *prev_lsn = lsn;
+                            new_lsn = Some(lsn);
+                        }
+                        Err(e) => {
+                            wal_err = Some(e);
+                            return Ok(());
                         }
                     }
                 }
@@ -1097,6 +1145,34 @@ impl BPlusTree {
             ranges.push((0, len.min(1)));
         }
         ranges
+    }
+    /// Delta for LogicalRestore: single contiguous range. Returns None if no
+    /// saving (delta >= full) so caller falls back to full old_value.
+    /// Encoding: [start:u32, new_len:u32, old_bytes...]
+    fn delta_encode(old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
+        if old == new {
+            return None;
+        }
+        let mut first = 0;
+        while first < old.len() && first < new.len() && old[first] == new[first] {
+            first += 1;
+        }
+        let mut last_old = old.len();
+        let mut last_new = new.len();
+        while last_old > first && last_new > first && old[last_old - 1] == new[last_new - 1] {
+            last_old -= 1;
+            last_new -= 1;
+        }
+        let old_slice = &old[first..last_old];
+        let new_len = (last_new - first) as u32;
+        let mut delta = Vec::with_capacity(8 + old_slice.len());
+        delta.extend_from_slice(&(first as u32).to_le_bytes());
+        delta.extend_from_slice(&new_len.to_le_bytes());
+        delta.extend_from_slice(old_slice);
+        if delta.len() >= old.len() {
+            return None;
+        }
+        Some(delta)
     }
 
     fn padded_slice(src: &[u8], start: usize, end: usize) -> Vec<u8> {
@@ -1702,7 +1778,32 @@ impl BPlusTree {
                 let pid = leaf.page_id;
                 let next_pid = leaf.next_leaf_page_id;
                 self.write_node(&leaf, txn_id, prev_lsn)?;
-                if old_value.is_none() {
+                if let Some(old) = &old_value {
+                    if let Some(ref wal) = self.wal
+                        && txn_id != 0
+                    {
+                        let rec = match Self::delta_encode(old, value) {
+                            Some(delta) => LogRecord::new_logical_restore_delta(
+                                0,
+                                txn_id,
+                                *prev_lsn,
+                                pid,
+                                key.to_vec(),
+                                delta,
+                            ),
+                            None => LogRecord::new_logical_restore(
+                                0,
+                                txn_id,
+                                *prev_lsn,
+                                pid,
+                                key.to_vec(),
+                                old.clone(),
+                            ),
+                        };
+                        let lsn = wal.append_record(rec)?;
+                        *prev_lsn = lsn;
+                    }
+                } else {
                     if let Some(ref wal) = self.wal
                         && txn_id != 0
                     {
@@ -1766,7 +1867,32 @@ impl BPlusTree {
                 debug_assert_eq!(root_copy, *root_read);
                 self.release_split_pages(&mut pages);
                 res?;
-                if old_value.is_none() {
+                if let Some(old) = &old_value {
+                    if let Some(ref wal) = self.wal
+                        && txn_id != 0
+                    {
+                        let rec = match Self::delta_encode(old, value) {
+                            Some(delta) => LogRecord::new_logical_restore_delta(
+                                0,
+                                txn_id,
+                                *prev_lsn,
+                                leaf_pid,
+                                key.to_vec(),
+                                delta,
+                            ),
+                            None => LogRecord::new_logical_restore(
+                                0,
+                                txn_id,
+                                *prev_lsn,
+                                leaf_pid,
+                                key.to_vec(),
+                                old.clone(),
+                            ),
+                        };
+                        let lsn = wal.append_record(rec)?;
+                        *prev_lsn = lsn;
+                    }
+                } else {
                     if let Some(ref wal) = self.wal
                         && txn_id != 0
                     {
@@ -1801,7 +1927,32 @@ impl BPlusTree {
             let pid = leaf.page_id;
             let next_pid = leaf.next_leaf_page_id;
             self.write_node(&leaf, txn_id, prev_lsn)?;
-            if old_value.is_none() {
+            if let Some(old) = &old_value {
+                if let Some(ref wal) = self.wal
+                    && txn_id != 0
+                {
+                    let rec = match Self::delta_encode(old, value) {
+                        Some(delta) => LogRecord::new_logical_restore_delta(
+                            0,
+                            txn_id,
+                            *prev_lsn,
+                            pid,
+                            key.to_vec(),
+                            delta,
+                        ),
+                        None => LogRecord::new_logical_restore(
+                            0,
+                            txn_id,
+                            *prev_lsn,
+                            pid,
+                            key.to_vec(),
+                            old.clone(),
+                        ),
+                    };
+                    let lsn = wal.append_record(rec)?;
+                    *prev_lsn = lsn;
+                }
+            } else {
                 if let Some(ref wal) = self.wal
                     && txn_id != 0
                 {
@@ -1852,7 +2003,32 @@ impl BPlusTree {
         );
         self.release_split_pages(&mut pages);
         res?;
-        if old_value.is_none() {
+        if let Some(old) = &old_value {
+            if let Some(ref wal) = self.wal
+                && txn_id != 0
+            {
+                let rec = match Self::delta_encode(old, value) {
+                    Some(delta) => LogRecord::new_logical_restore_delta(
+                        0,
+                        txn_id,
+                        *prev_lsn,
+                        leaf_pid_b,
+                        key.to_vec(),
+                        delta,
+                    ),
+                    None => LogRecord::new_logical_restore(
+                        0,
+                        txn_id,
+                        *prev_lsn,
+                        leaf_pid_b,
+                        key.to_vec(),
+                        old.clone(),
+                    ),
+                };
+                let lsn = wal.append_record(rec)?;
+                *prev_lsn = lsn;
+            }
+        } else {
             if let Some(ref wal) = self.wal
                 && txn_id != 0
             {
@@ -2277,10 +2453,25 @@ impl BPlusTree {
             Err(_) => return Ok(false),
         };
 
+        let old_val = leaf.values[idx].clone();
+        let pid = leaf.page_id;
         leaf.keys.remove(idx);
         leaf.values.remove(idx);
 
         self.rebalance_leaf(&mut root_guard, leaf, txn_id, prev_lsn)?;
+        if let Some(ref wal) = self.wal
+            && txn_id != 0
+        {
+            let lsn = wal.append_record(LogRecord::new_logical_restore(
+                0,
+                txn_id,
+                *prev_lsn,
+                pid,
+                key.to_vec(),
+                old_val,
+            ))?;
+            *prev_lsn = lsn;
+        }
         Ok(true)
     }
 
@@ -2308,12 +2499,14 @@ impl BPlusTree {
             let target_key = sorted_keys[key_idx];
             let mut leaf = self.find_leaf_page(*root_guard, target_key)?;
             let mut deleted_in_leaf = 0;
+            let mut deleted_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
             // Drain all keys from sorted_keys present in this leaf
             while key_idx < sorted_keys.len() {
                 let current_k = sorted_keys[key_idx];
                 match leaf.keys.binary_search_by(|k| k.as_slice().cmp(current_k)) {
                     Ok(pos) => {
+                        deleted_pairs.push((current_k.to_vec(), leaf.values[pos].clone()));
                         leaf.keys.remove(pos);
                         leaf.values.remove(pos);
                         deleted_in_leaf += 1;
@@ -2337,7 +2530,18 @@ impl BPlusTree {
             }
 
             if deleted_in_leaf > 0 {
+                let pid = leaf.page_id;
                 self.rebalance_leaf(&mut root_guard, leaf, txn_id, prev_lsn)?;
+                if let Some(ref wal) = self.wal
+                    && txn_id != 0
+                {
+                    for (dk, dv) in deleted_pairs {
+                        let lsn = wal.append_record(LogRecord::new_logical_restore(
+                            0, txn_id, *prev_lsn, pid, dk, dv,
+                        ))?;
+                        *prev_lsn = lsn;
+                    }
+                }
             } else {
                 // If nothing was deleted from this leaf, advance to avoid re-evaluating the same key
                 key_idx += 1;

@@ -1453,6 +1453,21 @@ impl Catalog {
         state.table_trees.values().cloned().collect()
     }
 
+    pub fn all_index_trees(&self) -> Vec<Arc<BPlusTree>> {
+        let state = self.state.read().unwrap();
+        state.index_trees.values().cloned().collect()
+    }
+
+    pub fn all_trees(&self) -> Vec<Arc<BPlusTree>> {
+        let state = self.state.read().unwrap();
+        state
+            .table_trees
+            .values()
+            .cloned()
+            .chain(state.index_trees.values().cloned())
+            .collect()
+    }
+
     pub fn table_tree(&self, table_id: u32) -> Option<Arc<BPlusTree>> {
         let state = self.state.read().unwrap();
         state.table_trees.get(&table_id).cloned()

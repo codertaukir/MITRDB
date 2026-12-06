@@ -248,6 +248,51 @@ impl LogRecord {
         }
     }
 
+    pub fn new_logical_restore(
+        lsn: Lsn,
+        txn_id: TxnId,
+        prev_lsn: Lsn,
+        page_id: PageId,
+        key: Vec<u8>,
+        old_value: Vec<u8>,
+    ) -> Self {
+        LogRecord {
+            lsn,
+            prev_lsn,
+            txn_id,
+            record_type: LogRecordType::Logical,
+            page_id,
+            offset: 1,
+            undo_next_lsn: INVALID_LSN,
+            redo_data: key,
+            undo_data: old_value,
+        }
+    }
+
+    /// Delta restore: offset=2, undo = [start:u32, new_len:u32, old_bytes...].
+    /// Server::open reads current value, replaces current[start..start+new_len]
+    /// with old_bytes to get old_value. Only for UPDATE where key still exists.
+    pub fn new_logical_restore_delta(
+        lsn: Lsn,
+        txn_id: TxnId,
+        prev_lsn: Lsn,
+        page_id: PageId,
+        key: Vec<u8>,
+        delta: Vec<u8>,
+    ) -> Self {
+        LogRecord {
+            lsn,
+            prev_lsn,
+            txn_id,
+            record_type: LogRecordType::Logical,
+            page_id,
+            offset: 2,
+            undo_next_lsn: INVALID_LSN,
+            redo_data: key,
+            undo_data: delta,
+        }
+    }
+
     pub fn new_commit(lsn: Lsn, txn_id: TxnId, prev_lsn: Lsn) -> Self {
         LogRecord {
             lsn,
@@ -654,20 +699,39 @@ impl WalInner {
             }
 
             match record.record_type {
-                LogRecordType::Begin
-                | LogRecordType::Update
-                | LogRecordType::Clr
-                | LogRecordType::Logical => {
-                    let entry = self
-                        .txn_trackers
-                        .entry(record.txn_id)
-                        .or_insert(WalTxnTracker {
-                            first_lsn: record.lsn,
-                            last_lsn: record.lsn,
-                            terminated: false,
-                        });
-                    entry.last_lsn = record.lsn;
-                    entry.terminated = false;
+                LogRecordType::Begin => {
+                    if let Some(entry) = self.txn_trackers.get_mut(&record.txn_id) {
+                        if entry.terminated {
+                            entry.first_lsn = record.lsn;
+                            entry.terminated = false;
+                        } else {
+                            entry.first_lsn = entry.first_lsn.min(record.lsn);
+                        }
+                        entry.last_lsn = record.lsn;
+                    } else {
+                        self.txn_trackers.insert(
+                            record.txn_id,
+                            WalTxnTracker {
+                                first_lsn: record.lsn,
+                                last_lsn: record.lsn,
+                                terminated: false,
+                            },
+                        );
+                    }
+                }
+                LogRecordType::Update | LogRecordType::Clr | LogRecordType::Logical => {
+                    if let Some(entry) = self.txn_trackers.get_mut(&record.txn_id) {
+                        entry.last_lsn = record.lsn;
+                    } else {
+                        self.txn_trackers.insert(
+                            record.txn_id,
+                            WalTxnTracker {
+                                first_lsn: record.lsn,
+                                last_lsn: record.lsn,
+                                terminated: false,
+                            },
+                        );
+                    }
                 }
                 LogRecordType::Commit | LogRecordType::Abort => {
                     let entry = self

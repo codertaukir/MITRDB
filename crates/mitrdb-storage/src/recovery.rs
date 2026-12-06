@@ -30,7 +30,9 @@ pub struct RecoveryReport {
     pub redone_records: usize,
     pub undone_records: usize,
     pub skipped_undos: Vec<SkippedUndo>,
-    pub uncommitted_leaf_keys: Vec<(TxnId, Vec<u8>)>,
+    pub uncommitted_leaf_keys: Vec<(TxnId, PageId, Vec<u8>)>,
+    pub uncommitted_restore_keys: Vec<(TxnId, PageId, Vec<u8>, Vec<u8>)>,
+    pub uncommitted_delta_restore_keys: Vec<(TxnId, PageId, Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,7 +278,9 @@ impl RecoveryManager {
             .map(|r| r.lsn)
             .collect();
         let mut skipped_undos = Vec::new();
-        let mut uncommitted_leaf_keys: Vec<(TxnId, Vec<u8>)> = Vec::new();
+        let mut uncommitted_leaf_keys: Vec<(TxnId, PageId, Vec<u8>)> = Vec::new();
+        let mut uncommitted_restore_keys: Vec<(TxnId, PageId, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut uncommitted_delta_restore_keys: Vec<(TxnId, PageId, Vec<u8>, Vec<u8>)> = Vec::new();
         while !active_txns.is_empty() {
             let max_txn = *active_txns
                 .iter()
@@ -488,7 +492,27 @@ impl RecoveryManager {
                     // Logical undo: uncommitted leaf key added by this txn, collect for
                     // Server::open logical delete. No physical bytes to undo.
                     if !rec.redo_data.is_empty() {
-                        uncommitted_leaf_keys.push((max_txn, rec.redo_data.clone()));
+                        if rec.offset == 1 {
+                            uncommitted_restore_keys.push((
+                                max_txn,
+                                rec.page_id,
+                                rec.redo_data.clone(),
+                                rec.undo_data.clone(),
+                            ));
+                        } else if rec.offset == 2 {
+                            uncommitted_delta_restore_keys.push((
+                                max_txn,
+                                rec.page_id,
+                                rec.redo_data.clone(),
+                                rec.undo_data.clone(),
+                            ));
+                        } else {
+                            uncommitted_leaf_keys.push((
+                                max_txn,
+                                rec.page_id,
+                                rec.redo_data.clone(),
+                            ));
+                        }
                     }
                     GLOBAL_METRICS.record_recovery_undo();
                     undone_count += 1;
@@ -566,6 +590,8 @@ impl RecoveryManager {
             undone_records: undone_count,
             skipped_undos,
             uncommitted_leaf_keys,
+            uncommitted_restore_keys,
+            uncommitted_delta_restore_keys,
         })
     }
 

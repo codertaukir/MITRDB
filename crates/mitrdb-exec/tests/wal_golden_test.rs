@@ -126,9 +126,12 @@ fn wal_golden_update_200x500b_1char() {
     }
     let delta = wal_bytes(&wal) - before;
     assert!(delta > 0, "WAL must grow on update");
+    // LogicalRestore delta: ~61B/update for crash-safe undo of UPDATE in
+    // multi-op txn (later split can move key, physical undo then fails).
+    // Baseline 26200 physical-only was crash-unsafe. 38400 = 26200 + 200*61.
     assert!(
-        delta < 30_000,
-        "UPDATE WAL blowup: delta={} threshold=30000 baseline=26200",
+        delta < 40_000,
+        "UPDATE WAL blowup: delta={} threshold=40000 baseline=38400",
         delta
     );
     let _ = std::fs::remove_dir_all(dir);

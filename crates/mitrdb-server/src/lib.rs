@@ -192,12 +192,89 @@ impl Server {
 
         let catalog = Arc::new(Catalog::with_storage(bpm.clone(), Some(wal.clone())));
 
-        // Post-recovery reconciliation: prune uncommitted keys whose physical undo was skipped
+        // Post-recovery reconciliation: prune uncommitted keys whose physical undo was skipped.
+        // Route by leaf page_id (already in WAL, no format change): the leaf that the
+        // Logical record touched still belongs to its owning tree unless it was freed
+        // by a merge in the tiny window between the Logical write and the crash.
+        // Fallback when page_id is gone (freed leaf): delete is no-op on missing key
+        // so it is safe on all trees; restore falls back to the Phase-1 invariant
+        // (index value empty, primary tuple non-empty).
+        let mut page_to_tree: HashMap<u32, std::sync::Arc<mitrdb_storage::BPlusTree>> =
+            HashMap::new();
+        if !report.uncommitted_leaf_keys.is_empty()
+            || !report.uncommitted_restore_keys.is_empty()
+            || !report.uncommitted_delta_restore_keys.is_empty()
+        {
+            for tree in catalog.all_trees() {
+                if let Ok(pids) = tree.collect_leaf_page_ids() {
+                    for pid in pids {
+                        page_to_tree.entry(pid).or_insert_with(|| tree.clone());
+                    }
+                }
+            }
+        }
         if !report.uncommitted_leaf_keys.is_empty() {
-            for tree in catalog.all_table_trees() {
-                for (tid, uk) in &report.uncommitted_leaf_keys {
+            for (tid, pid, uk) in &report.uncommitted_leaf_keys {
+                if let Some(tree) = page_to_tree.get(pid) {
                     let mut dummy_lsn = 0;
                     let _ = tree.delete_logged(*tid, &mut dummy_lsn, uk);
+                } else {
+                    for tree in catalog.all_trees() {
+                        let mut dummy_lsn = 0;
+                        let _ = tree.delete_logged(*tid, &mut dummy_lsn, uk);
+                    }
+                }
+            }
+        }
+        // Delta restores (offset==2, UPDATE only): rebuild old_value from current.
+        // Current None => committed DELETE after UPDATE won, skip, don't resurrect.
+        if !report.uncommitted_delta_restore_keys.is_empty() {
+            for (tid, pid, uk, delta) in &report.uncommitted_delta_restore_keys {
+                if delta.len() < 8 {
+                    continue;
+                }
+                let start = u32::from_le_bytes(delta[0..4].try_into().unwrap()) as usize;
+                let new_len = u32::from_le_bytes(delta[4..8].try_into().unwrap()) as usize;
+                let old_slice = &delta[8..];
+                let tree_opt = page_to_tree.get(pid).cloned().or_else(|| {
+                    catalog
+                        .all_trees()
+                        .into_iter()
+                        .find(|tr| tr.get(uk).ok().flatten().is_some())
+                });
+                if let Some(tree) = tree_opt {
+                    if let Ok(Some(cur)) = tree.get(uk) {
+                        if start <= cur.len() && start + new_len <= cur.len() {
+                            let mut old_val =
+                                Vec::with_capacity(cur.len() - new_len + old_slice.len());
+                            old_val.extend_from_slice(&cur[..start]);
+                            old_val.extend_from_slice(old_slice);
+                            old_val.extend_from_slice(&cur[start + new_len..]);
+                            let mut dummy_lsn = 0;
+                            let _ =
+                                tree.insert_or_replace_logged(*tid, &mut dummy_lsn, uk, &old_val);
+                        }
+                    }
+                }
+            }
+        }
+        if !report.uncommitted_restore_keys.is_empty() {
+            let table_trees = catalog.all_table_trees();
+            let index_trees = catalog.all_index_trees();
+            for (tid, pid, uk, old_val) in &report.uncommitted_restore_keys {
+                if let Some(tree) = page_to_tree.get(pid) {
+                    let mut dummy_lsn = 0;
+                    let _ = tree.insert_or_replace_logged(*tid, &mut dummy_lsn, uk, old_val);
+                } else {
+                    let targets = if old_val.is_empty() {
+                        &index_trees
+                    } else {
+                        &table_trees
+                    };
+                    for tree in targets {
+                        let mut dummy_lsn = 0;
+                        let _ = tree.insert_or_replace_logged(*tid, &mut dummy_lsn, uk, old_val);
+                    }
                 }
             }
         }
