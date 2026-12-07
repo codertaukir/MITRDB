@@ -1718,9 +1718,10 @@ impl BPlusTree {
         let _op_guard = self.bpm.acquire_op_shared();
 
         // FAST PATH: Zero-Allocation In-Place Leaf Mutation with Latched Range Hints
+        // FIX: root read sirf root_id copy tak - leaf latch + WAL tak root hold nahi karna.
+        // try_mutate andar se epoch/next/high_key se stale leaf reject karta hai, isliye safe.
         {
-            let root_guard = self.root_page_id.read();
-            let root_id = *root_guard;
+            let root_id = *self.root_page_id.read();
             let cur_epoch = self.hint_epoch.load(std::sync::atomic::Ordering::Acquire);
             let hint = THREAD_LEAF_HINTS.with(|hints| {
                 hints
@@ -1776,8 +1777,7 @@ impl BPlusTree {
         // so concurrent fast-path readers/writers are not blocked while parent pointers update.
         {
             let _split_guard = self.split_mutex.lock();
-            let root_read = self.root_page_id.read();
-            let mut root_copy = *root_read;
+            let mut root_copy = *self.root_page_id.read();
             // FIX: pehle leaf latch, PHIR read. Pehle read hota tha to fast-path ki
             // in-place insert stale copy se overwrite ho jaati thi.
             let leaf_pid = self.find_leaf_page_id(root_copy, key)?;
@@ -1882,7 +1882,7 @@ impl BPlusTree {
                     txn_id,
                     prev_lsn,
                 );
-                debug_assert_eq!(root_copy, *root_read);
+                debug_assert_eq!(root_copy, *self.root_page_id.read());
                 self.release_split_pages(&mut pages);
                 res?;
                 if let Some(old) = &old_value {
