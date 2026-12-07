@@ -1616,6 +1616,10 @@ impl TxnManager {
         });
         let txns_reclaimed = before_txns - txns.len();
 
+        // Overflow free ko MVCC/txn lock ke bahar karo, warna vacuum ke disk IO tak saare writer rukte hain.
+        // dead_overflow_heads pehle se collect hai, iske liye shard lock nahi chahiye.
+        drop(shards);
+        drop(txns);
         if !dead_overflow_heads.is_empty()
             && let Some(ref bpm) = self.bpm
         {
