@@ -1,5 +1,25 @@
 # MITRDB Roadmap
 
+## SINGLE-NODE ONLY (READ FIRST)
+
+This repo is single-node, Linux-only. Multinode / cluster NOT in this repo, separate cluster repo me jayega.
+
+### DEFERRED - write_node / B-tree encode redesign (do NOT do now)
+- Current: write_node per-call full-page buffer alloc, encode_payload_into fills 0 + encodes, changed_ranges -> WAL, LSN + CRC atomic.
+- Deferred: reuse thread-local scratch, avoid alloc + zero-fill + old clone, encode once. Keep WAL delta, LSN + CRC, parent pointers, recovery.
+- Why deferred: encode stable bottleneck nahi tha. Revisit only when 3-run median me top cost ho + duplicate-PK + soak PASS.
+
+## Release - next gate (v0.1.1, do NOT tag yet)
+Version: v0.1.1 - additive only, no breaking change.
+- [ ] cargo test --workspace --release --no-fail-fast green
+- [ ] cargo clippy --workspace --release 0 warnings
+- [ ] cargo fmt -p <crate> only
+- [ ] soak PASS, lost=0 phantom=0
+- [ ] backup/restore PASS
+- [ ] ROADMAP + README + LIMITATIONS match
+- [ ] git tag v0.1.1 only after gate green
+
+
 Status tracker. `[x]` = done and measured/tested, `[ ]` = pending.
 "measured" = confirmed from terminal output, "estimate" = not yet measured.
 
@@ -12,6 +32,9 @@ Status tracker. `[x]` = done and measured/tested, `[ ]` = pending.
 Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK IN) + UUID native DONE + vacuum-insert profiling DONE. Phase E: docs + final gate remaining.
 
 ## Done
+- [x] LogicalRestore UPDATE/DELETE + checkpoint WAL reclaim (a2d4d57). 6 files.
+- [x] Arc-backed lock keys (3c477ed): LockKey Key holds Arc byte-slice, no per-key Vec copy. 1 file.
+- [x] Owned batch chat path (813470f): insert_many_owned + insert_many_async_owned, no per-row clone. 2 files.
 - [x] Crash recovery ARIES local CLR anomaly & split reconciliation (19ebf03): Fixed bug where local CLR updates advancing page LSN caused contiguous backward undo slices to be treated as stale (`generated_clrs` tracking). Added `SkippedUndo` mechanism to capture skipped uncommitted records from page splits/churn and implemented post-recovery B+Tree key reconciliation via `catalog.all_table_trees()` in `Server::open`. `ckpt_reclaim` and `v1_group_f_server_tests` 100% pass, insert throughput ~52k rows/sec maintained.
 - [x] B+Tree, MVCC + Serializable, WAL + crash recovery + group commit, checkpoint + vacuum, backup/restore, indexes, SQL, TCP + TLS, metrics, CI
 - [x] Read-only commit skips WAL fsync (7c0f366)

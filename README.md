@@ -278,6 +278,15 @@ Know these before you use MITRDB.
 - Backup is a Rust call (`server.backup(path)`), not an SQL command. It refuses an existing destination folder.
 - There is no `CREATE DATABASE`. MITRDB is an embedded single-node engine: one database file is one database (`Server::open(path)`).
 
+### Chat batch path (owned, no per-row clone)
+
+Batch per conversation, SQL per message nahi.
+
+Normal: db.table("messages").insert_many_async_owned(rows)
+Payment: db.table("messages").insert_many_owned(rows2)
+
+Takes Vec by value, row len + FK/CHECK check karke InsertMany chalata hai. Engine generic hai.
+
 ## Benchmarks
 
 All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers are different, see 2026-12-01 evening section. Compare only on same disk.
@@ -340,7 +349,7 @@ Every item was run a small number of times on one machine; counts and exact scop
 
 Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) in progress.
 Poora tracker: [ROADMAP.md](ROADMAP.md). Copy-paste usage: [docs/QUICKSTART.md](docs/QUICKSTART.md).
-Out of scope: NoSQL, replication, consensus, sharding. Single-node, Linux-only.
+Out of scope now: NoSQL, replication, consensus, sharding. Single-node, Linux-only. Multinode / cluster NOT in this repo, separate cluster repo me jayega.
 
 
 ## Contributing

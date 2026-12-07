@@ -59,6 +59,10 @@
 - Many threads inserting auto-id rows into one table contend on one counter row. Measured (tmpfs, one run): 1 thread about 0.6 ms per insert, 4 threads 4-7 ms.
 - `insert_auto` claims its id from the `mitrdb_seq` counter in its own autocommit and retries a counter conflict up to 1000 times (yield + capped sleep backoff), also inside an explicit transaction. The row insert runs in the caller's transaction; a `Duplicate primary key` or retryable conflict on it also re-enters the same loop (full max(pk) scan, then retry). Inside an explicit transaction, a conflict that poisons the transaction may make the retry fail too (not tested). Tested: ROLLBACK/COMMIT inside an explicit txn (`insert_auto_txn.rs`, one run) and `auto_concurrent` (30 runs, autocommit).
 
+## Chat batch path (owned)
+- insert_many_owned + insert_many_async_owned: Vec by value, no per-row clone. Empty Vec -> 0. Row len == column count warna error. Per-row FK / CHECK check. Async = background sync ~10ms, process-crash 0 loss. Sync = 0 loss.
+- LockKey Key holds Arc byte-slice: lock path per-key Vec copy nahi.
+
 ## Durability / crash testing scope
 All results are observations from a small number of runs, not guarantees. Every power-loss drill used one QEMU VM, hard `virsh destroy`, `cache=directsync`, ext4, 4 writer threads (DDL drill: 1 thread), intent and ack logs synced with `sync_data()`. Each cut counts as one run. After every cut the drill also ran 1000-2000 more inserts to check the database still accepts writes.
 
