@@ -735,6 +735,117 @@ impl Table<'_> {
         let _async = mitrdb_exec::ForceAsyncCommit::new();
         self.insert_many_owned(rows)
     }
+    /// Batch with auto PK: one optimistic max(pk)+1 block, then one `InsertMany`.
+    /// Concurrent batch se duplicate aaye to pura batch retry, aadha commit kabhi nahi.
+    /// Seq table best-effort update hota hai, lag ho to single `insert_auto` max scan se heal karta hai.
+    pub fn insert_many_auto(&self, pk: &str, rows: Vec<Vec<Value>>) -> Result<Vec<i64>> {
+        self.check_name()?;
+        let schema = self
+            .server
+            .get_table_schema(&self.name)?
+            .ok_or_else(|| bad(format!("table '{}' not found", self.name)))?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if rows.len() > 1000 {
+            return Err(bad(
+                "insert_many_auto: batch too large, max 1000".to_string()
+            ));
+        }
+        let pk_idx = schema
+            .columns
+            .iter()
+            .position(|c| c.name == pk)
+            .ok_or_else(|| bad(format!("unknown column '{pk}'")))?;
+        for values in &rows {
+            if values.len() != schema.columns.len() {
+                return Err(bad("insert_many_auto: row len != columns".to_string()));
+            }
+        }
+        let n = rows.len();
+        for _attempt in 0..100usize {
+            let top = self
+                .find()
+                .columns(&[pk])
+                .order_by_desc(pk)
+                .limit(1)
+                .run()?;
+            let max_pk = match top.rows.first().and_then(|r| r.first()) {
+                Some(Value::Int64(v)) => *v,
+                _ => 0,
+            };
+            let start = max_pk
+                .checked_add(1)
+                .ok_or_else(|| bad("auto id overflow".to_string()))?;
+            let end = start
+                .checked_add((n as i64) - 1)
+                .ok_or_else(|| bad("auto id overflow".to_string()))?;
+            let mut filled: Vec<Vec<Value>> = Vec::with_capacity(n);
+            for (i, mut values) in rows.iter().cloned().enumerate() {
+                values[pk_idx] = Value::Int64(start + (i as i64));
+                filled.push(values);
+            }
+            match self.insert_many_owned(filled) {
+                Ok(_) => {
+                    self.bump_seq_to(end);
+                    return Ok((start..=end).collect());
+                }
+                Err(e) if insert_auto_retryable(&e) || e.to_string().contains("Duplicate") => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(bad("insert_many_auto: too many conflicts".to_string()))
+    }
+    /// Best-effort seq bump, error ignore karte hain, max scan ground truth hai.
+    fn bump_seq_to(&self, end: i64) {
+        const SEQ: &str = "mitrdb_seq";
+        let g = crate::ForceAutocommit::new();
+        if ensure_internal(
+            self.server,
+            SEQ,
+            "tbl text primary key, last_id int not null",
+        )
+        .is_err()
+        {
+            return;
+        }
+        drop(g);
+        let seq = self.server.table(SEQ);
+        let key = Value::Text(self.name.clone());
+        let g2 = crate::ForceAutocommit::new();
+        let cur = seq
+            .find()
+            .columns(&["last_id"])
+            .filter("tbl", "=", key.clone())
+            .run();
+        drop(g2);
+        let cur = match cur {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let prev = match cur.rows.first().and_then(|r| r.first()) {
+            Some(Value::Int64(n)) => Some(*n),
+            _ => None,
+        };
+        if let Some(p) = prev {
+            if p >= end {
+                return;
+            }
+        }
+        let g3 = crate::ForceAutocommit::new();
+        let _ = match prev {
+            None => seq.insert(&[("tbl", key.clone()), ("last_id", Value::Int64(end))]),
+            Some(p) => seq
+                .update()
+                .set("last_id", Value::Int64(end))
+                .filter("tbl", "=", key.clone())
+                .filter("last_id", "=", Value::Int64(p))
+                .run(),
+        };
+        drop(g3);
+    }
 
     /// Insert with auto-increment int primary key (max(pk)+1). Returns (id, affected).
     /// Retries if a concurrent insert grabbed the same id.

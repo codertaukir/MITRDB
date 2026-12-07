@@ -691,6 +691,8 @@ pub trait Orm {
     /// Create the table or bring it in line with the struct (data is kept).
     fn sync<M: Model>(&self) -> Result<Vec<String>>;
     fn insert<M: Model>(&self, m: &M) -> Result<usize>;
+    fn insert_many<M: Model>(&self, items: &[M]) -> Result<usize>;
+    fn insert_many_get_ids<M: Model>(&self, items: &[M]) -> Result<Vec<i64>>;
     /// Insert and return the generated id (needs a `#[col(auto)]` column).
     fn insert_get_id<M: Model>(&self, m: &M) -> Result<i64>;
     fn upsert<M: Model>(
@@ -760,6 +762,33 @@ impl Orm for Server {
                 self.table(M::TABLE).insert_auto(pk, &row).map(|(_, n)| n)
             }
         }
+    }
+    fn insert_many<M: Model>(&self, items: &[M]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if items.len() > 1000 {
+            return Err(err("insert_many: batch too large, max 1000"));
+        }
+        let rows = batch_rows::<M>(items);
+        match M::AUTO_PK {
+            None => self.table(M::TABLE).insert_many_owned(rows),
+            Some(pk) => self
+                .table(M::TABLE)
+                .insert_many_auto(pk, rows)
+                .map(|ids| ids.len()),
+        }
+    }
+    fn insert_many_get_ids<M: Model>(&self, items: &[M]) -> Result<Vec<i64>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > 1000 {
+            return Err(err("insert_many: batch too large, max 1000"));
+        }
+        let pk = M::AUTO_PK.ok_or_else(|| err("model has no #[col(auto)] column"))?;
+        let rows = batch_rows::<M>(items);
+        self.table(M::TABLE).insert_many_auto(pk, rows)
     }
     fn insert_get_id<M: Model>(&self, m: &M) -> Result<i64> {
         let pk = M::AUTO_PK.ok_or_else(|| err("model has no #[col(auto)] column"))?;
@@ -1127,6 +1156,25 @@ fn parse_check_in(part: &str) -> Result<Option<Vec<Value>>> {
 }
 
 /// Option fields that are None and have a `default` are left out, so the default applies.
+/// Batch ke liye har model ko COLUMNS order me Vec<Value> banao. PK slot placeholder rahega, Table overwrite karega.
+fn batch_rows<M: Model>(items: &[M]) -> Vec<Vec<Value>> {
+    items
+        .iter()
+        .map(|m| {
+            let row = with_defaults::<M>(stamped(m));
+            M::COLUMNS
+                .iter()
+                .map(|c| {
+                    row.iter()
+                        .find(|(n, _)| *n == c.name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::Null)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn with_defaults<M: Model>(row: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
     row.into_iter()
         .filter(|(n, v)| {
@@ -1197,6 +1245,33 @@ impl Orm for SessionOrm<'_> {
                 self.table(M::TABLE).insert_auto(pk, &row).map(|(_, n)| n)
             }
         }
+    }
+    fn insert_many<M: Model>(&self, items: &[M]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        if items.len() > 1000 {
+            return Err(err("insert_many: batch too large, max 1000"));
+        }
+        let rows = batch_rows::<M>(items);
+        match M::AUTO_PK {
+            None => self.table(M::TABLE).insert_many_owned(rows),
+            Some(pk) => self
+                .table(M::TABLE)
+                .insert_many_auto(pk, rows)
+                .map(|ids| ids.len()),
+        }
+    }
+    fn insert_many_get_ids<M: Model>(&self, items: &[M]) -> Result<Vec<i64>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > 1000 {
+            return Err(err("insert_many: batch too large, max 1000"));
+        }
+        let pk = M::AUTO_PK.ok_or_else(|| err("model has no #[col(auto)] column"))?;
+        let rows = batch_rows::<M>(items);
+        self.table(M::TABLE).insert_many_auto(pk, rows)
     }
     fn insert_get_id<M: Model>(&self, m: &M) -> Result<i64> {
         let pk = M::AUTO_PK.ok_or_else(|| err("model has no #[col(auto)] column"))?;
