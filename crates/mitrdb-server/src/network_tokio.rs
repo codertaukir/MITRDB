@@ -1,11 +1,12 @@
 use crate::network::{error_json, load_tls_config, success_json};
 use crate::{Server, TcpServerConfig};
+use mitrdb_storage::OverflowDescriptorV2;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle as StdJoin};
 use std::time::{Duration, Instant};
@@ -107,6 +108,7 @@ async fn run_tokio_server(
         .max(1);
     let db_sem = Arc::new(Semaphore::new(db_workers));
     let auth_map: TokioAuthMap = Arc::new(Mutex::new(HashMap::new()));
+    let active_uploads = Arc::new(AtomicUsize::new(0));
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -136,14 +138,15 @@ async fn run_tokio_server(
         let am = auth_map.clone();
         let acc = acceptor.clone();
         let dbs = db_sem.clone();
+        let au = active_uploads.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(a) = acc {
                 if let Ok(tls) = a.accept(stream).await {
-                    serve_conn(tls, peer, srv, cfg, sd, am, dbs).await;
+                    serve_conn(tls, peer, srv, cfg, sd, am, dbs, au).await;
                 }
             } else {
-                serve_conn(stream, peer, srv, cfg, sd, am, dbs).await;
+                serve_conn(stream, peer, srv, cfg, sd, am, dbs, au).await;
             }
         });
     }
@@ -158,6 +161,7 @@ async fn serve_conn<S>(
     _shutdown: Arc<AtomicBool>,
     auth_map: TokioAuthMap,
     db_sem: Arc<Semaphore>,
+    active_uploads: Arc<AtomicUsize>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -224,27 +228,356 @@ async fn serve_conn<S>(
     if let Some(tok) = pending_token {
         crate::scoped_auth::bind_session(session_id, &tok);
     }
+    let mut uploading = false;
+    let mut upload_started: Option<Instant> = None;
+    let mut upload_last: Option<Instant> = None;
     loop {
+        let read_timeout = if uploading {
+            let idle_deadline =
+                upload_last.and_then(|last| last.checked_add(config.blob_idle_timeout));
+            let total_deadline =
+                upload_started.and_then(|start| start.checked_add(config.blob_total_timeout));
+            let deadline = match (idle_deadline, total_deadline) {
+                (Some(i), Some(tt)) => Some(std::cmp::min(i, tt)),
+                (Some(i), None) => Some(i),
+                (None, Some(tt)) => Some(tt),
+                (None, None) => None,
+            };
+            match deadline {
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(rem) => rem,
+                    None => {
+                        let srv_ab = server.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = srv_ab.abort_blob_write(session_id);
+                        })
+                        .await;
+                        uploading = false;
+                        upload_started = None;
+                        upload_last = None;
+                        active_uploads.fetch_sub(1, Ordering::AcqRel);
+                        break;
+                    }
+                },
+                None => config.frame_timeout,
+            }
+        } else {
+            config.frame_timeout
+        };
         let req_bytes =
-            match read_frame_tokio(&mut stream, config.max_frame_bytes, config.frame_timeout).await
-            {
+            match read_frame_tokio(&mut stream, config.max_frame_bytes, read_timeout).await {
                 Ok(Some(v)) => v,
                 Ok(None) => break,
-                Err(_) => break,
+                Err(_) => {
+                    if uploading {
+                        let srv_ab = server.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = srv_ab.abort_blob_write(session_id);
+                        })
+                        .await;
+                        uploading = false;
+                        active_uploads.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    break;
+                }
             };
-        let req_str = String::from_utf8_lossy(&req_bytes).to_string();
-        let upper = req_str.to_ascii_uppercase();
-        if upper.starts_with("BLOB_") {
-            let _ = write_frame_tokio(
-                &mut stream,
-                &error_json(
-                    "BLOB_NOT_SUPPORTED_TOKIO",
-                    "BLOB on Tokio not yet enabled, use old TCP server",
+        if uploading {
+            upload_last = Some(Instant::now());
+            if req_bytes.as_slice() == b"BLOB_UPLOAD_FINISH" {
+                uploading = false;
+                upload_started = None;
+                upload_last = None;
+                active_uploads.fetch_sub(1, Ordering::AcqRel);
+                let srv2 = server.clone();
+                let desc_res =
+                    tokio::task::spawn_blocking(move || srv2.finish_blob_write(session_id)).await;
+                match desc_res {
+                    Ok(Ok(desc)) => {
+                        let resp = format!(
+                            r#"{{"status":"ok","result":{{"type":"blob_ref","head_page_id":{},"total_len":{},"payload_crc32c":{}}}}}"#,
+                            desc.head_page_id, desc.total_len, desc.payload_crc32c
+                        );
+                        let _ = write_frame_tokio(
+                            &mut stream,
+                            &resp.into_bytes(),
+                            config.max_frame_bytes,
+                        )
+                        .await;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = write_frame_tokio(
+                            &mut stream,
+                            &error_json("SQL_ERROR", &e.to_string()).into_bytes(),
+                            config.max_frame_bytes,
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        let _ = write_frame_tokio(
+                            &mut stream,
+                            &error_json("SQL_ERROR", "spawn_blocking failed").into_bytes(),
+                            config.max_frame_bytes,
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
+            if req_bytes.len() > 65536 {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("CHUNK_TOO_LARGE", "chunk frame must be <= 64KB").into_bytes(),
+                    config.max_frame_bytes,
                 )
-                .into_bytes(),
-                config.max_frame_bytes,
-            )
-            .await;
+                .await;
+                continue;
+            }
+            let srv2 = server.clone();
+            let chunk = req_bytes.clone();
+            let chunk_res =
+                tokio::task::spawn_blocking(move || srv2.write_blob_chunk(session_id, &chunk))
+                    .await;
+            match chunk_res {
+                Ok(Ok(())) => {
+                    let resp = format!(
+                        r#"{{"status":"ok","result":"CHUNK_OK","bytes":{}}}"#,
+                        req_bytes.len()
+                    );
+                    let _ =
+                        write_frame_tokio(&mut stream, &resp.into_bytes(), config.max_frame_bytes)
+                            .await;
+                }
+                _ => {
+                    let srv_ab = server.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = srv_ab.abort_blob_write(session_id);
+                    })
+                    .await;
+                    uploading = false;
+                    upload_started = None;
+                    upload_last = None;
+                    active_uploads.fetch_sub(1, Ordering::AcqRel);
+                    let msg = match chunk_res {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "spawn_blocking failed".to_string(),
+                    };
+                    let _ = write_frame_tokio(
+                        &mut stream,
+                        &error_json("SQL_ERROR", &msg).into_bytes(),
+                        config.max_frame_bytes,
+                    )
+                    .await;
+                }
+            }
+            continue;
+        }
+        let req_str = match std::str::from_utf8(&req_bytes) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("INVALID_UTF8", "request frame must contain UTF-8").into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+        };
+        if req_str.eq_ignore_ascii_case("BLOB_UPLOAD_START") {
+            let mut reserved = false;
+            loop {
+                let c = active_uploads.load(Ordering::Acquire);
+                if c >= config.max_concurrent_uploads {
+                    break;
+                }
+                if active_uploads
+                    .compare_exchange(c, c + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    reserved = true;
+                    break;
+                }
+            }
+            if !reserved {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("TOO_MANY_UPLOADS", "max concurrent blob uploads reached")
+                        .into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+            let srv2 = server.clone();
+            let begin_res =
+                tokio::task::spawn_blocking(move || srv2.begin_blob_write_default(session_id))
+                    .await;
+            match begin_res {
+                Ok(Ok(())) => {
+                    uploading = true;
+                    upload_started = Some(Instant::now());
+                    upload_last = Some(Instant::now());
+                    let _ = write_frame_tokio(
+                        &mut stream,
+                        &b"{\"status\":\"ok\",\"result\":\"BLOB_UPLOAD_STARTED\"}".to_vec(),
+                        config.max_frame_bytes,
+                    )
+                    .await;
+                }
+                _ => {
+                    active_uploads.fetch_sub(1, Ordering::AcqRel);
+                    let msg = match begin_res {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "spawn_blocking failed".to_string(),
+                    };
+                    let _ = write_frame_tokio(
+                        &mut stream,
+                        &error_json("SQL_ERROR", &msg).into_bytes(),
+                        config.max_frame_bytes,
+                    )
+                    .await;
+                }
+            }
+            continue;
+        }
+        if req_str
+            .to_ascii_uppercase()
+            .starts_with("BLOB_DOWNLOAD_RANGE ")
+            || req_str
+                .to_ascii_uppercase()
+                .starts_with("BLOB_DOWNLOAD_STREAM ")
+        {
+            let parts: Vec<&str> = req_str.split_whitespace().collect();
+            let parsed: Option<(u64, u64, u64, u64, u64)> =
+                if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_RANGE") && parts.len() == 6 {
+                    match (
+                        parts[1].parse::<u64>().ok(),
+                        parts[2].parse::<u64>().ok(),
+                        parts[3].parse::<u64>().ok(),
+                        parts[4].parse::<u64>().ok(),
+                        parts[5].parse::<u64>().ok(),
+                    ) {
+                        (Some(h), Some(tot), Some(crc), Some(off), Some(ln)) => {
+                            Some((h, tot, crc, off, ln))
+                        }
+                        _ => None,
+                    }
+                } else if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_STREAM") && parts.len() == 4
+                {
+                    match (
+                        parts[1].parse::<u64>().ok(),
+                        parts[2].parse::<u64>().ok(),
+                        parts[3].parse::<u64>().ok(),
+                    ) {
+                        (Some(h), Some(tot), Some(crc)) => Some((h, tot, crc, 0, tot)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            let (head, total, crc64, off, len) = match parsed {
+                Some(v) => v,
+                None => {
+                    let _ = write_frame_tokio(&mut stream, &error_json("BAD_DOWNLOAD_ARGS", "expected BLOB_DOWNLOAD_RANGE head total crc offset len or BLOB_DOWNLOAD_STREAM head total crc").into_bytes(), config.max_frame_bytes).await;
+                    continue;
+                }
+            };
+            if crc64 > u32::MAX as u64 {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("BAD_DOWNLOAD_ARGS", "crc out of range").into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+            if off.checked_add(len).is_none_or(|end| end > total) {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("OUT_OF_RANGE", "offset+len exceeds total_len").into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+            let desc = OverflowDescriptorV2 {
+                head_page_id: head,
+                total_len: total,
+                payload_crc32c: crc64 as u32,
+            };
+            let srv2 = server.clone();
+            let open_res =
+                tokio::task::spawn_blocking(move || srv2.open_blob_read(session_id, desc)).await;
+            if let Ok(Err(e)) = open_res {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("SQL_ERROR", &e.to_string()).into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+            if open_res.is_err() {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("SQL_ERROR", "spawn_blocking failed").into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+                continue;
+            }
+            let chunks = len.div_ceil(65536);
+            let hdr = format!(
+                r#"{{"status":"ok","result":"BLOB_DOWNLOAD_START","bytes":{},"chunks":{}}}"#,
+                len, chunks
+            );
+            let _ = write_frame_tokio(&mut stream, &hdr.into_bytes(), config.max_frame_bytes).await;
+            let mut cur = off;
+            let mut remain = len;
+            let mut dl_err: Option<String> = None;
+            while remain > 0 {
+                let step = std::cmp::min(remain, 65536) as usize;
+                let srv3 = server.clone();
+                let read_res = tokio::task::spawn_blocking(move || {
+                    srv3.read_blob_range(session_id, cur, step)
+                })
+                .await;
+                match read_res {
+                    Ok(Ok(bytes)) => {
+                        if let Err(e) =
+                            write_frame_tokio(&mut stream, &bytes, config.max_frame_bytes).await
+                        {
+                            dl_err = Some(e.to_string());
+                            break;
+                        }
+                        cur += step as u64;
+                        remain -= step as u64;
+                    }
+                    Ok(Err(e)) => {
+                        dl_err = Some(e.to_string());
+                        break;
+                    }
+                    Err(_) => {
+                        dl_err = Some("spawn_blocking failed".to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = dl_err {
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &error_json("SQL_ERROR", &msg).into_bytes(),
+                    config.max_frame_bytes,
+                )
+                .await;
+            } else {
+                let end = format!(
+                    r#"{{"status":"ok","result":"BLOB_DOWNLOAD_END","bytes":{}}}"#,
+                    len
+                );
+                let _ =
+                    write_frame_tokio(&mut stream, &end.into_bytes(), config.max_frame_bytes).await;
+            }
             continue;
         }
         if req_str.eq_ignore_ascii_case("PING") {
@@ -319,6 +652,14 @@ async fn serve_conn<S>(
         .unwrap_or_else(|_| error_json("SQL_ERROR", "spawn_blocking failed"));
         drop(db_permit);
         let _ = write_frame_tokio(&mut stream, &resp.into_bytes(), config.max_frame_bytes).await;
+    }
+    if uploading {
+        let srv_ab = server.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = srv_ab.abort_blob_write(session_id);
+        })
+        .await;
+        active_uploads.fetch_sub(1, Ordering::AcqRel);
     }
     let _ = server.close_session(session_id);
 }
