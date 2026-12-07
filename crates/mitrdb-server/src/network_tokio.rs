@@ -169,7 +169,7 @@ async fn serve_conn<S>(
     let hello = match read_frame_tokio(
         &mut stream,
         config.max_frame_bytes,
-        config.handshake_timeout,
+        std::cmp::min(config.handshake_timeout, config.frame_timeout),
     )
     .await
     {
@@ -195,7 +195,7 @@ async fn serve_conn<S>(
         let auth_frame = match read_frame_tokio(
             &mut stream,
             config.max_frame_bytes,
-            config.handshake_timeout,
+            std::cmp::min(config.handshake_timeout, config.frame_timeout),
         )
         .await
         {
@@ -672,8 +672,10 @@ async fn read_frame_tokio<S>(
 where
     S: AsyncRead + Unpin,
 {
+    let deadline = Instant::now() + timeout_dur;
     let mut header = [0u8; 4];
-    let read_res = tokio::time::timeout(timeout_dur, stream.read_exact(&mut header)).await;
+    let remain = deadline.saturating_duration_since(Instant::now());
+    let read_res = tokio::time::timeout(remain, stream.read_exact(&mut header)).await;
     let n_res = match read_res {
         Ok(v) => v,
         Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "frame timeout")),
@@ -691,7 +693,8 @@ where
         ));
     }
     let mut body = vec![0u8; len];
-    let read2 = tokio::time::timeout(timeout_dur, stream.read_exact(&mut body)).await;
+    let remain2 = deadline.saturating_duration_since(Instant::now());
+    let read2 = tokio::time::timeout(remain2, stream.read_exact(&mut body)).await;
     match read2 {
         Ok(Ok(_)) => Ok(Some(body)),
         Ok(Err(e)) => Err(e),

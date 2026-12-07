@@ -1,21 +1,19 @@
-use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
-use std::collections::{HashMap, VecDeque};
+use rustls::ServerConfig as RustlsServerConfig;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::io::BufReader;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 use mitrdb_exec::ExecutionResult;
 use mitrdb_query::Value;
 
+use crate::network_tokio::{TokioTcpHandle, spawn_tokio_tcp_server};
 use crate::{Error, Result, Server};
-use mitrdb_storage::OverflowDescriptorV2;
 
+#[cfg(test)]
 const PROTOCOL_VERSION: &str = "MITRDB/1";
 const DEFAULT_MAX_CONNECTIONS: usize = 128;
 const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -26,10 +24,6 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_BLOB_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 8;
-const AUTH_FAILURE_LIMIT: usize = 5;
-const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
-const AUTH_FAILURE_TRACKED_IP_LIMIT: usize = 4096;
-type AuthFailureMap = Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>;
 
 #[derive(Clone)]
 pub struct TcpServerConfig {
@@ -116,44 +110,34 @@ impl Default for TcpServerConfig {
 
 pub struct TcpServerHandle {
     local_addr: SocketAddr,
-    shutdown: Arc<AtomicBool>,
-    join: Mutex<Option<JoinHandle<Result<()>>>>,
+    inner: Mutex<Option<TokioTcpHandle>>,
 }
 
 impl TcpServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
-
     pub fn shutdown(&self) -> Result<()> {
-        self.shutdown.store(true, Ordering::Release);
-        let join = self.join.lock().unwrap().take();
-        match join {
-            Some(join) => join
-                .join()
-                .map_err(|_| Error::Io("TCP server thread panicked".to_string()))?,
-            None => Ok(()),
+        if let Some(h) = self.inner.lock().unwrap().take() {
+            h.shutdown();
+            h.join();
         }
+        Ok(())
     }
-
     pub fn wait(&self) -> Result<()> {
-        let join = self.join.lock().unwrap().take();
-        match join {
-            Some(join) => join
-                .join()
-                .map_err(|_| Error::Io("TCP server thread panicked".to_string()))?,
-            None => Ok(()),
+        if let Some(h) = self.inner.lock().unwrap().take() {
+            h.join();
         }
+        Ok(())
     }
 }
-
 impl Drop for TcpServerHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Ok(join) = self.join.get_mut()
-            && let Some(join) = join.take()
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(h) = g.take()
         {
-            let _ = join.join();
+            h.shutdown();
+            h.join();
         }
     }
 }
@@ -221,196 +205,14 @@ impl Server {
             ));
         }
 
-        let listener = TcpListener::bind(config.bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let local_addr = listener.local_addr()?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let thread_shutdown = Arc::clone(&shutdown);
-        let server = Arc::clone(self);
-        let join = thread::Builder::new()
-            .name("mitrdb-tcp-accept".to_string())
-            .spawn(move || accept_loop(listener, server, config, tls_config, thread_shutdown))?;
-
+        let _ = tls_config;
+        let tokio_handle = spawn_tokio_tcp_server(Arc::clone(self), config)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        let local_addr = tokio_handle.bound_addr;
         Ok(TcpServerHandle {
             local_addr,
-            shutdown,
-            join: Mutex::new(Some(join)),
+            inner: Mutex::new(Some(tokio_handle)),
         })
-    }
-}
-
-fn accept_loop(
-    listener: TcpListener,
-    server: Arc<Server>,
-    config: TcpServerConfig,
-    tls_config: Option<Arc<RustlsServerConfig>>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
-    let active_uploads = Arc::new(AtomicUsize::new(0));
-    let auth_failures: AuthFailureMap = Arc::new(Mutex::new(HashMap::new()));
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    let outcome = loop {
-        if shutdown.load(Ordering::Acquire) {
-            break Ok(());
-        }
-        let mut i = 0;
-        while i < workers.len() {
-            if workers[i].is_finished() {
-                let worker = workers.swap_remove(i);
-                let _ = worker.join();
-            } else {
-                i += 1;
-            }
-        }
-
-        match listener.accept() {
-            Ok((stream, peer_addr)) => {
-                if !reserve_connection(&active, config.max_connections) {
-                    // Close excess connections without writing plaintext into a TLS socket.
-                    drop(stream);
-                    continue;
-                }
-
-                let worker_server = Arc::clone(&server);
-                let worker_shutdown = Arc::clone(&shutdown);
-                let worker_active = Arc::clone(&active);
-                let worker_uploads = Arc::clone(&active_uploads);
-                let worker_config = config.clone();
-                let worker_tls = tls_config.clone();
-                let worker_auth_failures = Arc::clone(&auth_failures);
-                let peer_ip = peer_addr.ip();
-                match thread::Builder::new()
-                    .name("mitrdb-tcp-client".to_string())
-                    .spawn(move || {
-                        let _guard = ActiveConnection(worker_active);
-                        let _ = serve_connection(
-                            worker_server,
-                            stream,
-                            peer_ip,
-                            worker_config,
-                            worker_tls,
-                            worker_shutdown,
-                            worker_auth_failures,
-                            worker_uploads,
-                        );
-                    }) {
-                    Ok(worker) => workers.push(worker),
-                    Err(err) => {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        break Err(Error::from(err));
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                // idle: finish poisoned commits (one atomic load when none are pending)
-                server.resolve_poisoned();
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => break Err(Error::from(err)),
-        }
-    };
-
-    shutdown.store(true, Ordering::Release);
-    for worker in workers {
-        let _ = worker.join();
-    }
-    outcome
-}
-
-fn reserve_connection(active: &AtomicUsize, max: usize) -> bool {
-    let mut current = active.load(Ordering::Acquire);
-    loop {
-        if current >= max {
-            return false;
-        }
-        match active.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-struct ActiveConnection(Arc<AtomicUsize>);
-
-impl Drop for ActiveConnection {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn serve_connection(
-    server: Arc<Server>,
-    tcp_stream: TcpStream,
-    peer_ip: IpAddr,
-    config: TcpServerConfig,
-    tls_config: Option<Arc<RustlsServerConfig>>,
-    shutdown: Arc<AtomicBool>,
-    auth_failures: AuthFailureMap,
-    active_uploads: Arc<AtomicUsize>,
-) -> io::Result<()> {
-    tcp_stream.set_nodelay(true)?;
-    tcp_stream.set_read_timeout(Some(config.io_timeout))?;
-    tcp_stream.set_write_timeout(Some(config.io_timeout))?;
-
-    if let Some(tls_config) = tls_config {
-        let connection = ServerConnection::new(tls_config)
-            .map_err(|err| io::Error::other(format!("TLS setup failed: {err}")))?;
-        let mut stream = ClientStream::Tls(Box::new(StreamOwned::new(connection, tcp_stream)));
-        serve_stream(
-            &server,
-            &mut stream,
-            &config,
-            &shutdown,
-            peer_ip,
-            &auth_failures,
-            &active_uploads,
-        )
-    } else {
-        let mut stream = ClientStream::Plain(tcp_stream);
-        serve_stream(
-            &server,
-            &mut stream,
-            &config,
-            &shutdown,
-            peer_ip,
-            &auth_failures,
-            &active_uploads,
-        )
-    }
-}
-
-enum ClientStream {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
-}
-
-impl Read for ClientStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.read(buf),
-            Self::Tls(stream) => stream.read(buf),
-        }
-    }
-}
-impl Write for ClientStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.write(buf),
-            Self::Tls(stream) => stream.write(buf),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(stream) => stream.flush(),
-            Self::Tls(stream) => stream.flush(),
-        }
     }
 }
 
@@ -461,612 +263,8 @@ fn validate_private_key_permissions(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn serve_stream<S: Read + Write>(
-    server: &Arc<Server>,
-    stream: &mut S,
-    config: &TcpServerConfig,
-    shutdown: &AtomicBool,
-    peer_ip: IpAddr,
-    auth_failures: &AuthFailureMap,
-    active_uploads: &Arc<AtomicUsize>,
-) -> io::Result<()> {
-    let conn_started = Instant::now();
-    let handshake_limits = FrameLimits {
-        frame_timeout: Some(config.frame_timeout),
-        deadline: conn_started.checked_add(config.handshake_timeout),
-    };
-    let hello =
-        match read_frame_with_limits(stream, config.max_frame_bytes, shutdown, handshake_limits)? {
-            Some(frame) => frame,
-            None => return Ok(()),
-        };
-    if hello.as_slice() != PROTOCOL_VERSION.as_bytes() {
-        let _ = write_frame(
-            stream,
-            br#"{"status":"error","code":"PROTOCOL_MISMATCH","error":"send MITRDB/1 as the first frame"}"#,
-            config.max_frame_bytes,
-        );
-        return Ok(());
-    }
-    write_frame(
-        stream,
-        br#"{"status":"ok","protocol":"MITRDB/1"}"#,
-        config.max_frame_bytes,
-    )?;
-
-    let mut pending_token: Option<std::sync::Arc<crate::scoped_auth::ScopedToken>> = None;
-    if crate::scoped_auth::is_auth_enabled() || config.auth_token.is_some() {
-        if auth_is_rate_limited(auth_failures, peer_ip, Instant::now()) {
-            let _ = write_frame(
-                stream,
-                br#"{"status":"error","code":"AUTH_RATE_LIMITED","error":"authentication temporarily rate limited"}"#,
-                config.max_frame_bytes,
-            );
-            return Ok(());
-        }
-        let auth_frame = match read_frame_with_limits(
-            stream,
-            config.max_frame_bytes,
-            shutdown,
-            handshake_limits,
-        )? {
-            Some(frame) => frame,
-            None => return Ok(()),
-        };
-        let frame_str = String::from_utf8_lossy(&auth_frame).to_string();
-        match crate::scoped_auth::authenticate_legacy_frame(
-            &frame_str,
-            config.auth_token.as_ref().map(|v| v.as_str()),
-        ) {
-            Some(tok) => {
-                clear_auth_failures(auth_failures, peer_ip);
-                pending_token = Some(tok);
-                write_frame(
-                    stream,
-                    br#"{"status":"ok","authenticated":true}"#,
-                    config.max_frame_bytes,
-                )?;
-            }
-            None => {
-                record_auth_failure(auth_failures, peer_ip, Instant::now());
-                let _ = write_frame(
-                    stream,
-                    br#"{"status":"error","code":"AUTH_FAILED","error":"authentication failed"}"#,
-                    config.max_frame_bytes,
-                );
-                return Ok(());
-            }
-        }
-    }
-
-    let session_id = server.create_session();
-    if let Some(tok) = pending_token {
-        crate::scoped_auth::bind_session(session_id, &tok);
-    }
-    let mut uploading = false;
-    let mut upload_started: Option<Instant> = None;
-    let mut upload_last: Option<Instant> = None;
-    let result = loop {
-        if shutdown.load(Ordering::Acquire) {
-            break Ok(());
-        }
-        let upload_deadline = if uploading {
-            let idle = upload_last.and_then(|last| last.checked_add(config.blob_idle_timeout));
-            let total =
-                upload_started.and_then(|start| start.checked_add(config.blob_total_timeout));
-            match (idle, total) {
-                (Some(i), Some(tt)) => Some(std::cmp::min(i, tt)),
-                (Some(i), None) => Some(i),
-                (None, Some(tt)) => Some(tt),
-                (None, None) => None,
-            }
-        } else {
-            None
-        };
-        let cur_limits = FrameLimits {
-            frame_timeout: Some(config.frame_timeout),
-            deadline: upload_deadline,
-        };
-        let request =
-            match read_frame_with_limits(stream, config.max_frame_bytes, shutdown, cur_limits) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break Ok(()),
-                Err(err) => break Err(err),
-            };
-        if uploading {
-            upload_last = Some(Instant::now());
-            if request.as_slice() == b"BLOB_UPLOAD_FINISH" {
-                uploading = false;
-                upload_started = None;
-                upload_last = None;
-                active_uploads.fetch_sub(1, Ordering::AcqRel);
-                match server.finish_blob_write(session_id) {
-                    Ok(desc) => {
-                        write_response(
-                            stream,
-                            format!(
-                                r#"{{"status":"ok","result":{{"type":"blob_ref","head_page_id":{},"total_len":{},"payload_crc32c":{}}}}}"#,
-                                desc.head_page_id, desc.total_len, desc.payload_crc32c
-                            ),
-                            config.max_frame_bytes,
-                        )?;
-                    }
-                    Err(err) => {
-                        write_response(
-                            stream,
-                            error_json("SQL_ERROR", &err.to_string()),
-                            config.max_frame_bytes,
-                        )?;
-                    }
-                }
-                continue;
-            }
-            if request.len() > 65536 {
-                write_response(
-                    stream,
-                    error_json("CHUNK_TOO_LARGE", "chunk frame must be <= 64KB"),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-            match server.write_blob_chunk(session_id, &request) {
-                Ok(()) => {
-                    write_response(
-                        stream,
-                        format!(
-                            r#"{{"status":"ok","result":"CHUNK_OK","bytes":{}}}"#,
-                            request.len()
-                        ),
-                        config.max_frame_bytes,
-                    )?;
-                }
-                Err(err) => {
-                    let _ = server.abort_blob_write(session_id);
-                    uploading = false;
-                    upload_started = None;
-                    upload_last = None;
-                    active_uploads.fetch_sub(1, Ordering::AcqRel);
-                    write_response(
-                        stream,
-                        error_json("SQL_ERROR", &err.to_string()),
-                        config.max_frame_bytes,
-                    )?;
-                }
-            }
-            continue;
-        }
-        let request = match std::str::from_utf8(&request) {
-            Ok(request) => request.trim(),
-            Err(_) => {
-                write_response(
-                    stream,
-                    error_json("INVALID_UTF8", "request frame must contain UTF-8"),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-        };
-
-        if request.eq_ignore_ascii_case("BLOB_UPLOAD_START") {
-            if !reserve_connection(active_uploads, config.max_concurrent_uploads) {
-                write_response(
-                    stream,
-                    error_json("TOO_MANY_UPLOADS", "max concurrent blob uploads reached"),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-            match server.begin_blob_write_default(session_id) {
-                Ok(()) => {
-                    uploading = true;
-                    upload_started = Some(Instant::now());
-                    upload_last = Some(Instant::now());
-                    write_response(
-                        stream,
-                        r#"{"status":"ok","result":"BLOB_UPLOAD_STARTED"}"#.to_string(),
-                        config.max_frame_bytes,
-                    )?;
-                }
-                Err(err) => {
-                    active_uploads.fetch_sub(1, Ordering::AcqRel);
-                    write_response(
-                        stream,
-                        error_json("SQL_ERROR", &err.to_string()),
-                        config.max_frame_bytes,
-                    )?;
-                }
-            }
-            continue;
-        }
-        if request
-            .to_ascii_uppercase()
-            .starts_with("BLOB_DOWNLOAD_RANGE ")
-            || request
-                .to_ascii_uppercase()
-                .starts_with("BLOB_DOWNLOAD_STREAM ")
-        {
-            let parts: Vec<&str> = request.split_whitespace().collect();
-            let parsed: Option<(u64, u64, u64, u64, u64)> =
-                if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_RANGE") && parts.len() == 6 {
-                    match (
-                        parts[1].parse::<u64>().ok(),
-                        parts[2].parse::<u64>().ok(),
-                        parts[3].parse::<u64>().ok(),
-                        parts[4].parse::<u64>().ok(),
-                        parts[5].parse::<u64>().ok(),
-                    ) {
-                        (Some(h), Some(tot), Some(crc), Some(off), Some(ln)) => {
-                            Some((h, tot, crc, off, ln))
-                        }
-                        _ => None,
-                    }
-                } else if parts[0].eq_ignore_ascii_case("BLOB_DOWNLOAD_STREAM") && parts.len() == 4
-                {
-                    match (
-                        parts[1].parse::<u64>().ok(),
-                        parts[2].parse::<u64>().ok(),
-                        parts[3].parse::<u64>().ok(),
-                    ) {
-                        (Some(h), Some(tot), Some(crc)) => Some((h, tot, crc, 0, tot)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-            let (head, total, crc64, off, len) = match parsed {
-                Some(v) => v,
-                None => {
-                    write_response(
-                        stream,
-                        error_json(
-                            "BAD_DOWNLOAD_ARGS",
-                            "expected BLOB_DOWNLOAD_RANGE head total crc offset len or BLOB_DOWNLOAD_STREAM head total crc",
-                        ),
-                        config.max_frame_bytes,
-                    )?;
-                    continue;
-                }
-            };
-            if crc64 > u32::MAX as u64 {
-                write_response(
-                    stream,
-                    error_json("BAD_DOWNLOAD_ARGS", "crc out of range"),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-            if off.checked_add(len).is_none_or(|end| end > total) {
-                write_response(
-                    stream,
-                    error_json("OUT_OF_RANGE", "offset+len exceeds total_len"),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-            let desc = OverflowDescriptorV2 {
-                head_page_id: head,
-                total_len: total,
-                payload_crc32c: crc64 as u32,
-            };
-            if let Err(err) = server.open_blob_read(session_id, desc) {
-                write_response(
-                    stream,
-                    error_json("SQL_ERROR", &err.to_string()),
-                    config.max_frame_bytes,
-                )?;
-                continue;
-            }
-            let chunks = len.div_ceil(65536);
-            write_response(
-                stream,
-                format!(
-                    r#"{{"status":"ok","result":"BLOB_DOWNLOAD_START","bytes":{},"chunks":{}}}"#,
-                    len, chunks
-                ),
-                config.max_frame_bytes,
-            )?;
-            let mut cur = off;
-            let mut remain = len;
-            let mut dl_err: Option<String> = None;
-            while remain > 0 {
-                let step = std::cmp::min(remain, 65536) as usize;
-                match server.read_blob_range(session_id, cur, step) {
-                    Ok(bytes) => {
-                        if let Err(e) = write_frame(stream, &bytes, config.max_frame_bytes) {
-                            dl_err = Some(e.to_string());
-                            break;
-                        }
-                        cur += step as u64;
-                        remain -= step as u64;
-                    }
-                    Err(err) => {
-                        dl_err = Some(err.to_string());
-                        break;
-                    }
-                }
-            }
-            if let Some(msg) = dl_err {
-                write_response(
-                    stream,
-                    error_json("SQL_ERROR", &msg),
-                    config.max_frame_bytes,
-                )?;
-            } else {
-                write_response(
-                    stream,
-                    format!(
-                        r#"{{"status":"ok","result":"BLOB_DOWNLOAD_END","bytes":{}}}"#,
-                        len
-                    ),
-                    config.max_frame_bytes,
-                )?;
-            }
-            continue;
-        }
-        if request.eq_ignore_ascii_case("PING") {
-            write_response(
-                stream,
-                r#"{"status":"ok","result":"PONG"}"#.to_string(),
-                config.max_frame_bytes,
-            )?;
-            continue;
-        }
-        if request.eq_ignore_ascii_case("HEALTH") {
-            write_response(
-                stream,
-                r#"{"status":"ok","result":"READY"}"#.to_string(),
-                config.max_frame_bytes,
-            )?;
-            continue;
-        }
-        if request.eq_ignore_ascii_case("QUIT") {
-            write_response(
-                stream,
-                r#"{"status":"ok","result":"BYE"}"#.to_string(),
-                config.max_frame_bytes,
-            )?;
-            break Ok(());
-        }
-        if request.is_empty() {
-            write_response(
-                stream,
-                error_json("EMPTY_REQUEST", "request frame is empty"),
-                config.max_frame_bytes,
-            )?;
-            continue;
-        }
-
-        let prefix = request.get(..6).unwrap_or("");
-        let (is_async, sql) = if prefix.eq_ignore_ascii_case("ASYNC ") {
-            (true, request[6..].trim_start())
-        } else {
-            (false, request)
-        };
-        let response = if is_async {
-            match server.execute_in_session_async(session_id, sql) {
-                Ok(result) => success_json(&result),
-                Err(err) => error_json("SQL_ERROR", &err.to_string()),
-            }
-        } else {
-            match server.execute_in_session(session_id, request) {
-                Ok(result) => success_json(&result),
-                Err(err) => error_json("SQL_ERROR", &err.to_string()),
-            }
-        };
-        write_response(stream, response, config.max_frame_bytes)?;
-    };
-
-    if uploading {
-        active_uploads.fetch_sub(1, Ordering::AcqRel);
-    }
-    let _ = server.close_session(session_id);
-    result
-}
-
-fn prune_auth_failures(failures: &mut VecDeque<Instant>, now: Instant) {
-    while failures
-        .front()
-        .is_some_and(|at| now.saturating_duration_since(*at) >= AUTH_FAILURE_WINDOW)
-    {
-        failures.pop_front();
-    }
-}
-
-fn auth_is_rate_limited(state: &AuthFailureMap, ip: IpAddr, now: Instant) -> bool {
-    let Ok(mut map) = state.lock() else {
-        return true;
-    };
-    if !map.contains_key(&ip) && map.len() >= AUTH_FAILURE_TRACKED_IP_LIMIT {
-        return true;
-    }
-    let mut remove_entry = false;
-    let limited = if let Some(failures) = map.get_mut(&ip) {
-        prune_auth_failures(failures, now);
-        remove_entry = failures.is_empty();
-        failures.len() >= AUTH_FAILURE_LIMIT
-    } else {
-        false
-    };
-    if remove_entry {
-        map.remove(&ip);
-    }
-    limited
-}
-
-fn record_auth_failure(state: &AuthFailureMap, ip: IpAddr, now: Instant) {
-    let Ok(mut map) = state.lock() else {
-        return;
-    };
-    if map.len() >= AUTH_FAILURE_TRACKED_IP_LIMIT {
-        map.retain(|_, entries| {
-            prune_auth_failures(entries, now);
-            !entries.is_empty()
-        });
-        if map.len() >= AUTH_FAILURE_TRACKED_IP_LIMIT && !map.contains_key(&ip) {
-            // Fail closed for new identities when the bounded table is saturated.
-            return;
-        }
-    }
-    let entries = map.entry(ip).or_default();
-    prune_auth_failures(entries, now);
-    entries.push_back(now);
-}
-
-fn clear_auth_failures(state: &AuthFailureMap, ip: IpAddr) {
-    if let Ok(mut map) = state.lock() {
-        map.remove(&ip);
-    }
-}
-
-pub(crate) use crate::scoped_auth::constant_time_eq;
-
-/// Per-call limits that stop slow-loris clients from holding a worker thread forever.
-#[derive(Clone, Copy)]
-struct FrameLimits {
-    /// Max time from the first byte of a frame until the whole frame has arrived.
-    frame_timeout: Option<Duration>,
-    /// Absolute point in time by which the frame must be complete.
-    deadline: Option<Instant>,
-}
-
-impl FrameLimits {
-    #[cfg(test)]
-    const NONE: Self = Self {
-        frame_timeout: None,
-        deadline: None,
-    };
-}
-
-fn check_frame_deadlines(limits: FrameLimits, frame_started: Option<Instant>) -> io::Result<()> {
-    if limits.frame_timeout.is_none() && limits.deadline.is_none() {
-        return Ok(());
-    }
-    let now = Instant::now();
-    if limits.deadline.is_some_and(|deadline| now >= deadline) {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "handshake deadline exceeded",
-        ));
-    }
-    if let (Some(limit), Some(started)) = (limits.frame_timeout, frame_started)
-        && now.saturating_duration_since(started) >= limit
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "frame not completed within frame_timeout",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-fn read_frame<S: Read>(
-    stream: &mut S,
-    max_frame_bytes: usize,
-    shutdown: &AtomicBool,
-) -> io::Result<Option<Vec<u8>>> {
-    read_frame_with_limits(stream, max_frame_bytes, shutdown, FrameLimits::NONE)
-}
-
-fn read_frame_with_limits<S: Read>(
-    stream: &mut S,
-    max_frame_bytes: usize,
-    shutdown: &AtomicBool,
-    limits: FrameLimits,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut frame_started: Option<Instant> = None;
-    let mut header = [0u8; 4];
-    let mut offset = 0;
-    while offset < header.len() {
-        check_frame_deadlines(limits, frame_started)?;
-        match stream.read(&mut header[offset..]) {
-            Ok(0) if offset == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed inside frame header",
-                ));
-            }
-            Ok(n) => {
-                offset += n;
-                frame_started.get_or_insert_with(Instant::now);
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    let frame_len = u32::from_be_bytes(header) as usize;
-    if frame_len > max_frame_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame exceeds configured maximum",
-        ));
-    }
-    let mut frame = vec![0u8; frame_len];
-    offset = 0;
-    while offset < frame.len() {
-        check_frame_deadlines(limits, frame_started)?;
-        match stream.read(&mut frame[offset..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed inside frame payload",
-                ));
-            }
-            Ok(n) => offset += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if shutdown.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(Some(frame))
-}
-
-fn write_frame<S: Write>(stream: &mut S, frame: &[u8], max_frame_bytes: usize) -> io::Result<()> {
-    if frame.len() > max_frame_bytes || frame.len() > u32::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "response exceeds configured maximum frame size",
-        ));
-    }
-    stream.write_all(&(frame.len() as u32).to_be_bytes())?;
-    stream.write_all(frame)
-}
-
-fn write_response<S: Write>(
-    stream: &mut S,
-    response: String,
-    max_frame_bytes: usize,
-) -> io::Result<()> {
-    if response.len() <= max_frame_bytes {
-        return write_frame(stream, response.as_bytes(), max_frame_bytes);
-    }
-    write_frame(
-        stream,
-        br#"{"status":"error","code":"RESPONSE_TOO_LARGE","error":"response exceeds configured frame limit"}"#,
-        max_frame_bytes,
-    )
-}
+pub(crate) use crate::scoped_auth::constant_time_eq;
 
 pub(crate) fn success_json(result: &ExecutionResult) -> String {
     let encoded = match result {
@@ -1171,12 +369,37 @@ fn value_json(value: &Value) -> String {
 }
 
 #[cfg(test)]
+fn read_frame<S: std::io::Read>(
+    stream: &mut S,
+    max_frame_bytes: usize,
+    _shutdown: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    match stream.read_exact(&mut header) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > max_frame_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rustls::{ClientConnection, StreamOwned};
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     fn send_frame<W: Write>(writer: &mut W, payload: &[u8]) {
         let len = payload.len() as u32;
