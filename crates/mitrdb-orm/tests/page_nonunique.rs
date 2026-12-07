@@ -1,4 +1,5 @@
 use mitrdb_orm::*;
+use std::collections::HashSet;
 
 #[derive(Model, Debug)]
 struct Pn {
@@ -70,4 +71,13 @@ fn page_nonunique_pinned() {
         seen_pk.extend(page.iter().map(|m| m.id));
     }
     eprintln!("PN pk total_seen={} of 50", seen_pk.len());
+    // Negative control: naive ts cursor MUST miss, PK cursor MUST be complete.
+    assert!(
+        seen.len() < 50,
+        "naive ts cursor should miss, got {}",
+        seen.len()
+    );
+    assert_eq!(seen_pk.len(), 50, "PK cursor must see all 50");
+    let uniq: HashSet<i64> = seen_pk.iter().cloned().collect();
+    assert_eq!(uniq.len(), 50, "PK cursor must not duplicate");
 }

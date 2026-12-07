@@ -471,6 +471,27 @@ pub struct ModelQuery<'a, M> {
     _p: PhantomData<fn() -> M>,
 }
 
+/// One cursor page. Chat list must use this, not `offset()`.
+/// `next_cursor` opaque hai, caller isko parse na kare. `has_more` false => `next_cursor` None.
+#[derive(Debug, Clone)]
+pub struct Page<M> {
+    pub items: Vec<M>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+fn encode_cursor_v1(id: i64) -> String {
+    format!("v1:{id}")
+}
+
+fn decode_cursor_v1(s: &str) -> Result<i64> {
+    let rest = s
+        .strip_prefix("v1:")
+        .ok_or_else(|| err("bad cursor: expected v1:"))?;
+    rest.parse::<i64>()
+        .map_err(|_| err("bad cursor: not an i64"))
+}
+
 impl<'a, M: Model> ModelQuery<'a, M> {
     /// Bind this typed query to a specific session instead of the default session.
     pub fn in_session(mut self, session_id: SessionId) -> Self {
@@ -540,6 +561,74 @@ impl<'a, M: Model> ModelQuery<'a, M> {
         n: usize,
     ) -> Result<Vec<M>> {
         self.filter(c.lt(first)).order_by_desc(c).limit(n).run()
+    }
+    /// Chat forward: `id > cursor`, oldest first. `cursor=None` => pehli page.
+    /// Andar sirf `page_after(id)` / `ORDER BY id LIMIT n+1`, `OFFSET` kabhi nahi.
+    pub fn paginate_after_id(
+        self,
+        c: Col<M, i64>,
+        cursor: Option<&str>,
+        n: usize,
+        extract: impl Fn(&M) -> i64,
+    ) -> Result<Page<M>> {
+        if n == 0 || n > 200 {
+            return Err(err("paginate: n must be 1..=200"));
+        }
+        let mut items = match cursor {
+            None => self.order_by(c).limit(n + 1).run()?,
+            Some(cur) => {
+                let last = decode_cursor_v1(cur)?;
+                self.page_after(c, last, n + 1)?
+            }
+        };
+        let has_more = items.len() > n;
+        if has_more {
+            items.pop();
+        }
+        let next_cursor = if has_more {
+            items.last().map(|m| encode_cursor_v1(extract(m)))
+        } else {
+            None
+        };
+        Ok(Page {
+            items,
+            next_cursor,
+            has_more,
+        })
+    }
+    /// Chat backward: `id < cursor`, newest first. `cursor=None` => newest page.
+    /// Naya message beech me aaye to bhi duplicate nahi hoga, OFFSET jaisa shift nahi.
+    pub fn paginate_before_id(
+        self,
+        c: Col<M, i64>,
+        cursor: Option<&str>,
+        n: usize,
+        extract: impl Fn(&M) -> i64,
+    ) -> Result<Page<M>> {
+        if n == 0 || n > 200 {
+            return Err(err("paginate: n must be 1..=200"));
+        }
+        let mut items = match cursor {
+            None => self.order_by_desc(c).limit(n + 1).run()?,
+            Some(cur) => {
+                let first = decode_cursor_v1(cur)?;
+                self.page_before(c, first, n + 1)?
+            }
+        };
+        let has_more = items.len() > n;
+        if has_more {
+            items.pop();
+        }
+        let next_cursor = if has_more {
+            items.last().map(|m| encode_cursor_v1(extract(m)))
+        } else {
+            None
+        };
+        Ok(Page {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
     pub fn filter_between(self, b: (Cond<M>, Cond<M>)) -> Self {
         self.filter(b.0).filter(b.1)
