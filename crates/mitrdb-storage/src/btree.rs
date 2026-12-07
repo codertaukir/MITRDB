@@ -927,7 +927,8 @@ impl BPlusTree {
                         new_payload.extend_from_slice(&buf[ipos..old_payload_len]);
                         debug_assert_eq!(new_payload.len(), new_payload_len);
                         let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
-                        for (start, end) in ranges {
+                        let mut recs: Vec<LogRecord> = Vec::with_capacity(ranges.len() + 1);
+                        for (idx, (start, end)) in ranges.into_iter().enumerate() {
                             let redo_end = end.min(new_payload_len);
                             let redo = if redo_end > start {
                                 Self::padded_slice(&new_payload, start, redo_end)
@@ -941,19 +942,29 @@ impl BPlusTree {
                                 Vec::new()
                             };
                             let offset = (PAGE_HEADER_SIZE + start) as u16;
-                            match wal.append_record(LogRecord::new_update(
-                                0, txn_id, *prev_lsn, pid, offset, redo, undo,
-                            )) {
-                                Ok(lsn) => {
-                                    *prev_lsn = lsn;
-                                    new_lsn = Some(lsn);
-                                }
-                                Err(e) => {
-                                    wal_err = Some(e);
-                                    return Ok(());
-                                }
+                            let prev = if idx == 0 { *prev_lsn } else { INVALID_LSN };
+                            recs.push(LogRecord::new_update(
+                                0, txn_id, prev, pid, offset, redo, undo,
+                            ));
+                        }
+                        recs.push(LogRecord::new_logical(
+                            0,
+                            txn_id,
+                            INVALID_LSN,
+                            pid,
+                            key.to_vec(),
+                        ));
+                        match wal.append_records_batch(&mut recs) {
+                            Ok(lsn) => {
+                                *prev_lsn = lsn;
+                                new_lsn = Some(lsn);
+                            }
+                            Err(e) => {
+                                wal_err = Some(e);
+                                return Ok(());
                             }
                         }
+                        logical_done = true;
                     }
                 } else {
                     // Log only the 2-byte key_cnt (16..18) and the newly shifted/inserted tail (ipos..new_payload_len)
@@ -1003,6 +1014,7 @@ impl BPlusTree {
                             redo_tail,
                             undo_tail,
                         ),
+                        LogRecord::new_logical(0, txn_id, INVALID_LSN, pid, key.to_vec()),
                     ];
                     let batch_res = wal.append_records_batch(&mut recs);
                     LEAF_WAL_SCRATCH.with(|s| {
@@ -1016,6 +1028,7 @@ impl BPlusTree {
                         Ok(lsn2) => {
                             *prev_lsn = lsn2;
                             new_lsn = Some(lsn2);
+                            logical_done = true;
                         }
                         Err(e) => {
                             wal_err = Some(e);
