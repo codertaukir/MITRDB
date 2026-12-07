@@ -862,6 +862,7 @@ impl BPlusTree {
                 return Ok(()); // needs split
             }
             let ipos = insert_pos.unwrap_or(old_payload_len);
+            let mut logical_done = false;
 
             if let Some(ref wal) = self.wal
                 && txn_id != 0
@@ -893,14 +894,17 @@ impl BPlusTree {
                         redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len]
                             .copy_from_slice(value);
                         let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
-                        let mut rec =
-                            LogRecord::new_update(0, txn_id, *prev_lsn, pid, offset, redo, undo);
-                        let app_res = wal.append_record_ref(&mut rec);
+                        let mut recs = [
+                            LogRecord::new_update(0, txn_id, *prev_lsn, pid, offset, redo, undo),
+                            LogRecord::new_logical(0, txn_id, INVALID_LSN, pid, key.to_vec()),
+                        ];
+                        let app_res = wal.append_records_batch(&mut recs);
                         LEAF_WAL_SCRATCH.with(|s| {
                             let mut s = s.borrow_mut();
-                            s.b0 = std::mem::take(&mut rec.undo_data);
-                            s.b1 = std::mem::take(&mut rec.redo_data);
+                            s.b0 = std::mem::take(&mut recs[0].undo_data);
+                            s.b1 = std::mem::take(&mut recs[0].redo_data);
                         });
+                        logical_done = true;
                         match app_res {
                             Ok(lsn) => {
                                 *prev_lsn = lsn;
@@ -1023,6 +1027,7 @@ impl BPlusTree {
 
             if let Some(ref wal) = self.wal
                 && txn_id != 0
+                && !logical_done
             {
                 match wal.append_record(LogRecord::new_logical(
                     0,
