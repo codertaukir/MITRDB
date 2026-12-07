@@ -303,6 +303,18 @@ Restore drill: cargo run --release -p mitrdb-server --example restore_drill <bac
 
 v0.1.1 results: test PASS, clippy 0 warnings, audit exit 0, soak 1h PASS rows=79450 lost=0 phantom=0 peak 20MB, big drill 1M rows backup 0.71s restore 5.81s bad=0
 
+### Install (no Rust needed)
+
+Download v0.1.1 Linux x86_64: https://github.com/codertaukir/MITRDB/releases/tag/v0.1.1
+
+curl -L https://github.com/codertaukir/MITRDB/releases/download/v0.1.1/mitrdb-v0.1.1-linux-x86_64.tar.gz -o mitrdb.tar.gz
+SHA256: 175a433c9be870ce870765ac7c9006f36dd94c412eec586f6d988997f418a69b
+Verify: echo SHA + mitrdb.tar.gz | sha256sum -c -
+Extract: tar -xzf mitrdb.tar.gz
+Test: ./mitrdb-cli --db /tmp/test.db --wal /tmp/test.wal --sql CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
+Server: MITRDB_AUTH_TOKEN=<32+ bytes> ./mitrdb-cli --listen 127.0.0.1:7432 --db /tmp/test.db --wal /tmp/test.wal --tls-cert cert.pem --tls-key key.pem
+Remote bind needs BOTH TLS + auth token. Loopback pe TLS optional hai.
+
 ## Benchmarks
 
 All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers are different, see 2026-12-01 evening section. Compare only on same disk.
