@@ -414,8 +414,9 @@ TCP `ASYNC <SQL>` prefix: normal message Async, default Sync (payment). `execute
 Batch-100/frame: 64 user 59680 rows/s, 0.96ms/row, 0 error - batching is the real fix. Tokio network-only next, multi-node on hold.
 
 ## 2026-12-02 - Tokio Network-Only (User -> Server -> DB)
-Architecture: User -> Server (Tokio) -> DB. DB never talks directly to the user. Tokio is only the Server network part — accept + TLS + AUTH + framing. DB stays sync/blocking, via `spawn_blocking`. Old TCP server kept as fallback. Tokio BLOB still returns `BLOB_NOT_SUPPORTED_TOKIO`, use old server for BLOB.
+Architecture: User -> Server (Tokio) -> DB. DB never talks directly to the user. Tokio is only the Server network part — accept + TLS + AUTH + framing. DB stays sync/blocking, via `spawn_blocking`. Old blocking TCP server was kept as fallback then. Step 7 (2026-12-07) deleted it — single Tokio path now, BLOB on Tokio.
 Commit: b21e373 Tokio network-only: accept + TLS + AUTH + framing, DB via spawn_blocking.
+Step 7: fca87aa BLOB upload/download on Tokio + wire probe, 0f01d2a bind_tcp delegates to Tokio + dead blocking delete + slow-loris single-deadline frame timeout fix, a1a3089 Tokio 100ms idle tick resolves poisoned commits via spawn_blocking (old accept-loop parity). `bind_tcp` API unchanged (local_addr/shutdown/wait), CLI + attack tests run on Tokio.
 Tests: `tokio_basic_probe` PASS — PING + CREATE + INSERT + SELECT + ASYNC + QUIT. `tokio_fast_users_probe` PASS — TLS + AUTH, 16 users batch-10 8000 rows errs 0, 32 users batch-100 320000 rows errs 0.
 Numbers (same load, same VM): 16 users batch-10 cold — Tokio 3947 rows/s vs old 8790 rows/s (cold-start difference). 32 users batch-100 warm — Tokio 11078 rows/s vs old 10784 rows/s, req p50 276ms vs 271ms, p99 661ms vs 825ms — equal, Tokio p99 slightly better. Handshake Tokio 10ms vs old 1ms — TLS async scheduling, tuning remaining.
 Soak (VM): 1 min PASS 20 rounds growth 0MB, 5 min PASS 139 rounds growth 0MB, 10 min PASS 294 rounds growth 1MB. 30 min stopped by user, skip.

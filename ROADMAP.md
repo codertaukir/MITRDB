@@ -342,14 +342,14 @@ SHOULD done: S1/S2/S3/S4/S5/S6/S7/S8/S9/S10 sab done - S1 DONE native UUID
 NICE baki: JSON TEXT me, FTS not, LISTEN/NOTIFY Redis pe, Postgres wire not - backend inka wait not karta
 
 ### Tokio Network-Only - DONE 2026-12-02 (b21e373)
-- User -> Server (Tokio) -> DB, no direct DB. Tokio: accept + TLS + AUTH + framing, DB spawn_blocking. Old TCP fallback kept, BLOB not yet on Tokio.
+- User -> Server (Tokio) -> DB, no direct DB. Tokio: accept + TLS + AUTH + framing, DB spawn_blocking. Old blocking fallback deleted in Step 7 (0f01d2a), BLOB on Tokio (fca87aa), single Tokio path, bind_tcp API unchanged. Idle tick resolves poisoned commits (a1a3089).
 - tokio_basic PASS, tokio_fast_users TLS+AUTH PASS. 32 users batch-100: Tokio 11078 rows/s vs old 10784 rows/s, p99 661ms vs 825ms — parity.
 - Soak VM: 1/5/10 min PASS, growth 0-1MB. 30 min skip.
 
 ### Next - How to make fast (thought through, in order)
 - 1. Batch B-tree leaf-latch: 100 rows going to 2-3 leaves, put them in 1 latch, end per-row latch. Biggest win, but handle split + hint invalidation.
 - 2. WAL group-commit: 32 txn fight on WAL mutex at once, leader flushes once.
-- 3. Tokio tune: worker 4 -> CPU count, len+payload in one vectored write, remove per-frame timeout timer, per-conn deadline.
+- 3. Tokio tune: worker 4 -> CPU count, len+payload in one vectored write, single deadline per frame (done Step 7), per-conn deadline.
 - 4. DB worker pool: dedicated DB threads + bounded channel instead of spawn_blocking, end contention from blocking pool.
 
 ### Next

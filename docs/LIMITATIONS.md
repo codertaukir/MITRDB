@@ -43,6 +43,7 @@
 - Engine `ALTER COLUMN TYPE`: int, text, bool, bytes, and int to timestamp work. int to float is refused.
 
 **Network**
+- Single network path is Tokio: `bind_tcp` delegates to Tokio, old blocking accept/serve code deleted in Step 7. API unchanged (`local_addr`/`shutdown`/`wait`).
 - Protocol: 4-byte big-endian length + payload. First frame `MITRDB/1`, then optional `AUTH <token>`, then plain SQL text or BLOB frames (see Size: streaming BLOB over TCP). One TCP frame is at most 1 MB by default (`max_frame_bytes`); BLOB binary chunks are capped at 64 KB inside that.
 - Auth failures are rate limited: 5 per 60 s per IP.
 - Clients must set `TCP_NODELAY` and send length + payload in ONE write. Measured: 41163 us per statement without, 431 us with nodelay, 95 us in-process (small sample).
