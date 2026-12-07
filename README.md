@@ -6,9 +6,9 @@ A transactional database engine written in Rust.
 
 MITRDB is built from the storage layer up: a B+Tree storage engine, a write-ahead log with
 crash recovery, MVCC transactions with serializable range locking, and online backup.
-It is a **single-node, Linux-only** embedded and networked SQL/ORM engine (`v0.1.0`).
+It is a **single-node, Linux-only** embedded and networked SQL/ORM engine (`v0.1.1`).
 
-### `v0.1.0` Production & Operational Guidelines
+### `v0.1.1` Production & Operational Guidelines
 - **Daily online backups:** Schedule `server.backup(dir)` followed by `Server::validate_backup(dir)` (and periodic `Server::restore` drills to a fresh directory).
 - **Restrictive file permissions:** Run the server under `umask 077` (systemd: `UMask=0077`) so `.db`, `.wal`, checkpoint metadata, and backup files remain owner-only (`0600` / `0700`).
 - **Disk space monitoring:** Keep ample free disk space on the WAL volume; WAL segments are reclaimed on `server.checkpoint()`, and a full disk fails writes cleanly without silent data loss.
@@ -62,16 +62,32 @@ The project is a Cargo workspace. Each crate has one responsibility:
 | `mitrdb-exec` | Query execution |
 | `mitrdb-server` | Server and benchmark examples |
 
-## Linux Quick Install
+## Install - Binary (no Rust needed, Linux x86_64)
+
+Download v0.1.1: https://github.com/codertaukir/MITRDB/releases/tag/v0.1.1
+
+curl -L https://github.com/codertaukir/MITRDB/releases/download/v0.1.1/mitrdb-v0.1.1-linux-x86_64.tar.gz -o mitrdb.tar.gz
+SHA256: 175a433c9be870ce870765ac7c9006f36dd94c412eec586f6d988997f418a69b
+Verify: echo SHA + mitrdb.tar.gz | sha256sum -c -
+Extract: tar -xzf mitrdb.tar.gz
+Test: ./mitrdb-cli --db /tmp/test.db --wal /tmp/test.wal --sql CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
+
+## Install - From source (Rust needed)
+
+cargo build --release
+Binary: target/release/mitrdb-cli (server + SQL, mitrdb-server is library, uski binary nahi banti)
+
+
 
 ```bash
-cargo install --git https://github.com/codertaukir/MITRDB mitrdb-server
+# use binary download above, cargo install mitrdb-server kaam nahi karta - server library hai
 ```
 
 ## Getting started
 
 ### Requirements
-- A recent stable Rust toolchain (Rust 2024 edition / let-chains support)
+- Binary install: no Rust needed, Linux x86_64 only.
+- From source: recent stable Rust toolchain (Rust 2024 edition / let-chains support)
 - Linux only. Other platforms are not supported.
 
 ### Build
@@ -303,17 +319,7 @@ Restore drill: cargo run --release -p mitrdb-server --example restore_drill <bac
 
 v0.1.1 results: test PASS, clippy 0 warnings, audit exit 0, soak 1h PASS rows=79450 lost=0 phantom=0 peak 20MB, big drill 1M rows backup 0.71s restore 5.81s bad=0
 
-### Install (no Rust needed)
-
-Download v0.1.1 Linux x86_64: https://github.com/codertaukir/MITRDB/releases/tag/v0.1.1
-
-curl -L https://github.com/codertaukir/MITRDB/releases/download/v0.1.1/mitrdb-v0.1.1-linux-x86_64.tar.gz -o mitrdb.tar.gz
-SHA256: 175a433c9be870ce870765ac7c9006f36dd94c412eec586f6d988997f418a69b
-Verify: echo SHA + mitrdb.tar.gz | sha256sum -c -
-Extract: tar -xzf mitrdb.tar.gz
-Test: ./mitrdb-cli --db /tmp/test.db --wal /tmp/test.wal --sql CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
-Server: MITRDB_AUTH_TOKEN=<32+ bytes> ./mitrdb-cli --listen 127.0.0.1:7432 --db /tmp/test.db --wal /tmp/test.wal --tls-cert cert.pem --tls-key key.pem
-Remote bind needs BOTH TLS + auth token. Loopback pe TLS optional hai.
+### Install - see top: Install - Binary (no Rust needed)
 
 ## Benchmarks
 
@@ -375,14 +381,14 @@ Every item was run a small number of times on one machine; counts and exact scop
 
 ## Roadmap
 
-Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) in progress.
+Current status: Phase A (BLOB) + B (TCP) + C (probes) + D (UPSERT, partial unique, CHECK IN) done. Phase E (docs + final gate) done, v0.1.1 released.
 Poora tracker: [ROADMAP.md](ROADMAP.md). Copy-paste usage: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 Out of scope now: NoSQL, replication, consensus, sharding. Single-node, Linux-only. Multinode / cluster NOT in this repo, separate cluster repo me jayega.
 
 
 ## Contributing
 
-MITRDB is at `v0.1.0` (single-node, Linux-only). Issues, benchmarks, and discussion are welcome.
+MITRDB is at `v0.1.1` (single-node, Linux-only). Issues, benchmarks, and discussion are welcome.
 
 ## License
 
