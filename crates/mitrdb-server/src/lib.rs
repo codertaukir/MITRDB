@@ -663,26 +663,6 @@ impl Server {
         self.catalog.get_table_schema(name)
     }
 
-    #[allow(dead_code)]
-    fn execute_with_txn_slot(
-        &self,
-        sql: &str,
-        active_txn: &mut Option<TxnId>,
-        default_isolation: IsolationLevel,
-    ) -> Result<ExecutionResult> {
-        GLOBAL_METRICS.record_query();
-        let profiling = mitrdb_observe::profiling_enabled();
-        let parse_started = profiling.then(std::time::Instant::now);
-        let plan = self.query_engine.parse_and_plan(sql)?;
-        if let Some(started) = parse_started {
-            mitrdb_observe::record_profile_duration(
-                mitrdb_observe::ProfilePhase::ParsePlan,
-                started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            );
-        }
-        self.execute_plan_with_txn_slot(plan, active_txn, default_isolation)
-    }
-
     fn execute_plan_with_txn_slot(
         &self,
         plan: PhysicalPlan,

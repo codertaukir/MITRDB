@@ -62,7 +62,6 @@ pub struct ScopedToken {
 #[derive(Debug, Default)]
 pub struct AuthStore {
     pub by_secret: HashMap<String, Arc<ScopedToken>>,
-    pub by_id: HashMap<String, Arc<ScopedToken>>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +98,7 @@ fn audit_push(entry: String) {
     g.push(entry);
 }
 
+#[cfg(test)]
 pub fn audit_entries() -> Vec<String> {
     audit_lock().lock().unwrap().clone()
 }
@@ -111,6 +111,7 @@ pub fn install_auth_store(store: AuthStore) {
     *store_lock().write().unwrap() = Some(Arc::new(store));
 }
 
+#[cfg(test)]
 pub fn clear_for_tests() {
     *store_lock().write().unwrap() = None;
     session_lock().write().unwrap().clear();
@@ -160,14 +161,17 @@ pub fn authenticate_legacy_frame(frame: &str, legacy: Option<&str>) -> Option<Ar
     if !constant_time_eq(supplied.as_bytes(), secret.as_bytes()) {
         return None;
     }
-    let mut scopes = ScopeSet::default();
-    scopes.global = SCOPE_READ | SCOPE_WRITE | SCOPE_DDL;
+    let scopes = ScopeSet {
+        global: SCOPE_READ | SCOPE_WRITE | SCOPE_DDL,
+        ..Default::default()
+    };
     Some(Arc::new(ScopedToken {
         id: "legacy".to_string(),
         scopes,
     }))
 }
 
+#[cfg(test)]
 pub fn install_legacy_if_needed(legacy: Option<&str>) {
     if is_auth_enabled() {
         return;
@@ -178,17 +182,17 @@ pub fn install_legacy_if_needed(legacy: Option<&str>) {
     if secret.is_empty() {
         return;
     }
-    let mut scopes = ScopeSet::default();
-    scopes.global = SCOPE_READ | SCOPE_WRITE | SCOPE_DDL;
+    let scopes = ScopeSet {
+        global: SCOPE_READ | SCOPE_WRITE | SCOPE_DDL,
+        ..Default::default()
+    };
     let tok = Arc::new(ScopedToken {
         id: "legacy".to_string(),
         scopes,
     });
     let mut by_secret = HashMap::new();
-    let mut by_id = HashMap::new();
-    by_secret.insert(secret.to_string(), tok.clone());
-    by_id.insert("legacy".to_string(), tok);
-    install_auth_store(AuthStore { by_secret, by_id });
+    by_secret.insert(secret.to_string(), tok);
+    install_auth_store(AuthStore { by_secret });
 }
 
 pub fn load_token_file(path: &Path) -> Result<AuthStore, String> {
@@ -225,23 +229,18 @@ pub fn unbind_session(session_id: u64) {
     session_lock().write().unwrap().remove(&session_id);
 }
 
+#[cfg(test)]
 pub fn revoke_token(token_id: &str) {
     {
         let mut g = store_lock().write().unwrap();
         if let Some(arc) = g.as_ref() {
             let mut by_secret = HashMap::new();
-            let mut by_id = HashMap::new();
             for (sec, tok) in arc.by_secret.iter() {
                 if tok.id != token_id {
                     by_secret.insert(sec.clone(), tok.clone());
                 }
             }
-            for (id, tok) in arc.by_id.iter() {
-                if tok.id != token_id {
-                    by_id.insert(id.clone(), tok.clone());
-                }
-            }
-            *g = Some(Arc::new(AuthStore { by_secret, by_id }));
+            *g = Some(Arc::new(AuthStore { by_secret }));
         }
     }
     revoked_lock().write().unwrap().insert(token_id.to_string());
@@ -298,7 +297,7 @@ fn parse_one_scope(s: &str, out: &mut ScopeSet) -> Result<(), String> {
 
 pub fn parse_token_file_content(content: &str) -> Result<AuthStore, String> {
     let mut by_secret = HashMap::new();
-    let mut by_id = HashMap::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for (lineno, raw) in content.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -324,7 +323,7 @@ pub fn parse_token_file_content(content: &str) -> Result<AuthStore, String> {
                 lineno + 1
             ));
         }
-        if by_id.contains_key(&id) {
+        if seen_ids.contains(&id) {
             return Err(format!("line {}: duplicate token id '{id}'", lineno + 1));
         }
         if by_secret.contains_key(&secret) {
@@ -341,13 +340,13 @@ pub fn parse_token_file_content(content: &str) -> Result<AuthStore, String> {
             id: id.clone(),
             scopes,
         });
-        by_secret.insert(secret, tok.clone());
-        by_id.insert(id, tok);
+        seen_ids.insert(id);
+        by_secret.insert(secret, tok);
     }
-    if by_id.is_empty() {
+    if seen_ids.is_empty() {
         return Err("token file has no tokens".to_string());
     }
-    Ok(AuthStore { by_secret, by_id })
+    Ok(AuthStore { by_secret })
 }
 
 fn extract_after(sql_upper: &str, keyword: &str) -> Option<String> {
@@ -375,23 +374,23 @@ pub fn required_scope_for_sql(sql: &str) -> (RequiredScope, Option<String>) {
         || upper.starts_with("EXPLAIN")
         || upper.starts_with("PRAGMA")
     {
-        let t = extract_after(&upper, " FROM ").or_else(|| extract_after(&upper, " JOIN "));
+        let t = extract_after(upper, " FROM ").or_else(|| extract_after(upper, " JOIN "));
         return (RequiredScope::Read, t);
     }
     if upper.starts_with("INSERT") {
-        let t = extract_after(&upper, " INTO ");
+        let t = extract_after(upper, " INTO ");
         return (RequiredScope::Write, t);
     }
     if upper.starts_with("UPDATE") {
-        let t = extract_after(&upper, "UPDATE ");
+        let t = extract_after(upper, "UPDATE ");
         return (RequiredScope::Write, t);
     }
     if upper.starts_with("DELETE") {
-        let t = extract_after(&upper, " FROM ");
+        let t = extract_after(upper, " FROM ");
         return (RequiredScope::Write, t);
     }
     if upper.starts_with("UPSERT") || upper.starts_with("REPLACE") {
-        let t = extract_after(&upper, " INTO ");
+        let t = extract_after(upper, " INTO ");
         return (RequiredScope::Write, t);
     }
     if upper.starts_with("CREATE")
@@ -401,7 +400,7 @@ pub fn required_scope_for_sql(sql: &str) -> (RequiredScope, Option<String>) {
         || upper.starts_with("VACUUM")
         || upper.starts_with("CHECKPOINT")
     {
-        let t = extract_after(&upper, " TABLE ");
+        let t = extract_after(upper, " TABLE ");
         return (RequiredScope::Ddl, t);
     }
     if upper.starts_with("BEGIN")
@@ -488,10 +487,10 @@ mod tests {
             "reader reader-secret-123456 read\nwriter writer-secret-123456 messages:write\nmsgro msgro-secret-123456 table:messages:read\n",
         )
         .unwrap();
-        assert_eq!(store.by_id.len(), 3);
-        assert!(store.by_id["reader"].scopes.global & SCOPE_READ != 0);
+        assert_eq!(store.by_secret.len(), 3);
+        assert!(store.by_secret["reader-secret-123456"].scopes.global & SCOPE_READ != 0);
         assert_eq!(
-            store.by_id["msgro"]
+            store.by_secret["msgro-secret-123456"]
                 .scopes
                 .table
                 .get("messages")
@@ -601,7 +600,7 @@ mod tests {
             std::fs::write(&good, "a a-secret-12345678 read\n").unwrap();
             std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
             let store = load_token_file(&good).unwrap();
-            assert_eq!(store.by_id.len(), 1);
+            assert_eq!(store.by_secret.len(), 1);
             let _ = std::fs::remove_file(&good);
             let bad = dir.join("mitrdb_test_tokens_bad.txt");
             std::fs::write(&bad, "a a-secret-12345678 superuser\n").unwrap();

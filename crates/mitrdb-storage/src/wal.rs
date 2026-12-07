@@ -4,8 +4,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use std::os::unix::io::AsRawFd;
-
 use mitrdb_common::{Error, INVALID_LSN, Lsn, MAGIC_BYTES, PageId, Result, TxnId};
 use mitrdb_observe::GLOBAL_METRICS;
 
@@ -546,45 +544,6 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn write_and_sync_uring(
-    ring: &mut io_uring::IoUring,
-    file: &std::fs::File,
-    offset: u64,
-    buf: &[u8],
-) -> std::io::Result<()> {
-    use io_uring::{opcode, types};
-
-    let fd = types::Fd(file.as_raw_fd());
-
-    let write_op = opcode::Write::new(fd, buf.as_ptr(), buf.len() as u32)
-        .offset(offset)
-        .build()
-        .flags(io_uring::squeue::Flags::IO_LINK);
-
-    let fsync_op = opcode::Fsync::new(fd)
-        .flags(types::FsyncFlags::DATASYNC)
-        .build();
-
-    unsafe {
-        let mut sq = ring.submission();
-        sq.push(&write_op)
-            .map_err(|_| std::io::Error::other("SQ full on write"))?;
-        sq.push(&fsync_op)
-            .map_err(|_| std::io::Error::other("SQ full on fsync"))?;
-    }
-
-    ring.submit_and_wait(2)?;
-
-    for cqe in ring.completion() {
-        if cqe.result() < 0 {
-            return Err(std::io::Error::from_raw_os_error(-cqe.result()));
-        }
-    }
-
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 struct WalSegmentMeta {
     segment_id: u64,
@@ -623,8 +582,6 @@ struct FlushSegmentWork {
 struct FlushBatch {
     segments: Vec<FlushSegmentWork>,
     arena: Vec<u8>,
-    #[allow(dead_code)]
-    target_lsn: Lsn,
     drained_records: Vec<PendingRecord>,
     bytes_by_seg: HashMap<u64, u64>,
 }
@@ -765,8 +722,6 @@ pub struct WalManager {
     bpm_listeners: Mutex<Vec<std::sync::Weak<crate::buffer_pool::BufferPoolManager>>>,
     /// (segment_id, open_file_handle) cached for fast sequential append & flush.
     active_segment_file: Mutex<Option<(u64, std::fs::File)>>,
-    #[allow(dead_code)]
-    ring: Mutex<Option<io_uring::IoUring>>,
     /// Pages whose page_lsn is <= this value get a full-page image on their next logged write.
     ckpt_full_image_threshold: std::sync::atomic::AtomicU64,
     /// Test-only: allow n appends, then fail one (-1 = off).
@@ -826,7 +781,6 @@ impl WalManager {
             path: path_buf,
             bpm_listeners: Mutex::new(Vec::new()),
             active_segment_file: Mutex::new(None),
-            ring: Mutex::new(io_uring::IoUring::new(16).ok()),
             ckpt_full_image_threshold: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "fault-injection")]
             fail_append_after: std::sync::atomic::AtomicI64::new(-1),
@@ -2129,7 +2083,6 @@ impl WalManager {
         FlushBatch {
             segments: by_seg,
             arena: batch_arena,
-            target_lsn,
             drained_records,
             bytes_by_seg,
         }
@@ -2167,39 +2120,6 @@ impl WalManager {
                 *active_slot = None;
                 return Err(e.into());
             }
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn perform_sync_io(&self, batch: &FlushBatch) -> Result<()> {
-        let mut active_slot = self.active_segment_file.lock();
-        for seg in &batch.segments {
-            if seg.slice_start == seg.slice_end {
-                continue;
-            }
-            let needs_reopen = match active_slot.as_ref() {
-                Some((id, _)) => *id != seg.segment_id,
-                None => true,
-            };
-            if needs_reopen {
-                let file = wal_open_opts()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&seg.path)?;
-                set_nocow(&file);
-                *active_slot = Some((seg.segment_id, file));
-            }
-            let file = &mut active_slot.as_mut().unwrap().1;
-            let sync_started = std::time::Instant::now();
-            if let Err(e) = file.sync_data() {
-                *active_slot = None;
-                return Err(e.into());
-            }
-            GLOBAL_METRICS
-                .record_wal_sync_ns(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
         Ok(())
     }
@@ -2245,33 +2165,6 @@ impl WalManager {
                 .record_wal_sync_ns(sync_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn apply_flush_success(inner: &mut WalInner, target_lsn: Lsn) {
-        let mut drained = 0usize;
-        let mut max_lsn = inner.flushed_lsn;
-        let mut bytes_by_seg: HashMap<u64, u64> = HashMap::new();
-        for item in &inner.pending {
-            if item.lsn > target_lsn {
-                break;
-            }
-            *bytes_by_seg.entry(item.segment_id).or_insert(0) += item.len as u64;
-            max_lsn = item.lsn;
-            drained += 1;
-        }
-        if drained == 0 {
-            return;
-        }
-        for (seg_id, nbytes) in bytes_by_seg {
-            if let Some(seg) = inner.segments.iter_mut().find(|s| s.segment_id == seg_id) {
-                seg.flushed_bytes = seg.flushed_bytes.saturating_add(nbytes);
-            }
-        }
-        inner.drain_pending(drained);
-        inner.flushed_lsn = max_lsn;
-        inner.written_lsn = inner.written_lsn.max(max_lsn);
-        GLOBAL_METRICS.record_wal_flush();
     }
 
     /// Synchronous flush performed entirely under the WAL mutex.

@@ -4,8 +4,6 @@
     clippy::type_complexity,
     unused_imports
 )]
-#![allow(dead_code)]
-
 use mitrdb_server::{ExecutionResult, Server};
 use std::path::PathBuf;
 
@@ -39,16 +37,6 @@ fn load(s: &Server, t: &str, n: i64, nulls: bool) {
         i = end;
     }
 }
-fn dump(s: &Server, t: &str) -> String {
-    match s
-        .execute_sql(&format!("SELECT * FROM {t} ORDER BY id"))
-        .unwrap()
-    {
-        ExecutionResult::Rows { rows, .. } => format!("{:?}", rows),
-        o => panic!("expected rows, got {o:?}"),
-    }
-}
-
 use std::time::Instant;
 
 #[test]

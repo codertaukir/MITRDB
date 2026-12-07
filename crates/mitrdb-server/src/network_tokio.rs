@@ -261,9 +261,6 @@ async fn serve_conn<S>(
                             let _ = srv_ab.abort_blob_write(session_id);
                         })
                         .await;
-                        uploading = false;
-                        upload_started = None;
-                        upload_last = None;
                         active_uploads.fetch_sub(1, Ordering::AcqRel);
                         break;
                     }

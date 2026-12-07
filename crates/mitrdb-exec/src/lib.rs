@@ -68,7 +68,6 @@ struct DdlTableLockGuard<'a> {
     active: bool,
 }
 
-#[allow(dead_code)]
 impl<'a> DdlTableLockGuard<'a> {
     fn acquire(txn_mgr: &'a TxnManager, table_id: u32) -> Result<Self> {
         let tid = txn_mgr.begin_with_isolation(IsolationLevel::Serializable)?;
@@ -93,31 +92,6 @@ impl<'a> DdlTableLockGuard<'a> {
                     Error::WriteConflict(msg) => Err(Error::WriteConflict(msg)),
                     other => Err(other),
                 }
-            }
-        }
-    }
-
-    fn commit(mut self) -> Result<u64> {
-        self.active = false;
-        Self::commit_or_abort(self.txn_mgr, self.tid)
-    }
-
-    fn commit_or_abort(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
-        match txn_mgr.commit(tid) {
-            Ok(ts) => Ok(ts),
-            Err(e) => {
-                let _ = txn_mgr.abort(tid);
-                Err(e)
-            }
-        }
-    }
-
-    fn commit_or_abort_async(txn_mgr: &TxnManager, tid: TxnId) -> Result<u64> {
-        match txn_mgr.commit_async(tid) {
-            Ok(ts) => Ok(ts),
-            Err(e) => {
-                let _ = txn_mgr.abort(tid);
-                Err(e)
             }
         }
     }
@@ -2740,14 +2714,6 @@ impl Executor {
         txn_mgr
             .lock_manager()
             .acquire(tid, LockKey::Table(table_id), LockMode::Shared)
-    }
-
-    #[allow(dead_code)]
-    fn acquire_table_exclusive<'a>(
-        txn_mgr: &'a TxnManager,
-        table_id: u32,
-    ) -> Result<DdlTableLockGuard<'a>> {
-        DdlTableLockGuard::acquire(txn_mgr, table_id)
     }
 
     /// A failed commit must not leak the txn (and its locks): roll it back, keep the original error.
