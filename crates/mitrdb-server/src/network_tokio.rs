@@ -1,4 +1,4 @@
-use crate::network::{constant_time_eq, error_json, load_tls_config, success_json};
+use crate::network::{error_json, load_tls_config, success_json};
 use crate::{Server, TcpServerConfig};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -182,7 +182,8 @@ async fn serve_conn<S>(
         config.max_frame_bytes,
     )
     .await;
-    if let Some(expected) = &config.auth_token {
+    let mut pending_token: Option<std::sync::Arc<crate::scoped_auth::ScopedToken>> = None;
+    if crate::scoped_auth::is_auth_enabled() || config.auth_token.is_some() {
         if auth_limited(&auth_map, peer_ip, Instant::now()) {
             let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"AUTH_RATE_LIMITED\",\"error\":\"authentication temporarily rate limited\"}".to_vec(), config.max_frame_bytes).await;
             return;
@@ -197,25 +198,32 @@ async fn serve_conn<S>(
             Ok(Some(v)) => v,
             _ => return,
         };
-        let supplied = String::from_utf8_lossy(&auth_frame);
-        let ok = supplied
-            .strip_prefix("AUTH ")
-            .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
-            .unwrap_or(false);
-        if !ok {
-            record_auth_fail(&auth_map, peer_ip, Instant::now());
-            let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"AUTH_FAILED\",\"error\":\"authentication failed\"}".to_vec(), config.max_frame_bytes).await;
-            return;
+        let frame_str = String::from_utf8_lossy(&auth_frame).to_string();
+        match crate::scoped_auth::authenticate_legacy_frame(
+            &frame_str,
+            config.auth_token.as_ref().map(|v| v.as_str()),
+        ) {
+            Some(tok) => {
+                clear_auth_fail(&auth_map, peer_ip);
+                pending_token = Some(tok);
+                let _ = write_frame_tokio(
+                    &mut stream,
+                    &b"{\"status\":\"ok\",\"authenticated\":true}".to_vec(),
+                    config.max_frame_bytes,
+                )
+                .await;
+            }
+            None => {
+                record_auth_fail(&auth_map, peer_ip, Instant::now());
+                let _ = write_frame_tokio(&mut stream, &b"{\"status\":\"error\",\"code\":\"AUTH_FAILED\",\"error\":\"authentication failed\"}".to_vec(), config.max_frame_bytes).await;
+                return;
+            }
         }
-        clear_auth_fail(&auth_map, peer_ip);
-        let _ = write_frame_tokio(
-            &mut stream,
-            &b"{\"status\":\"ok\",\"authenticated\":true}".to_vec(),
-            config.max_frame_bytes,
-        )
-        .await;
     }
     let session_id = server.create_session();
+    if let Some(tok) = pending_token {
+        crate::scoped_auth::bind_session(session_id, &tok);
+    }
     loop {
         let req_bytes =
             match read_frame_tokio(&mut stream, config.max_frame_bytes, config.frame_timeout).await

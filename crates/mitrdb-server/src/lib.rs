@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod network;
 pub mod network_tokio;
+mod scoped_auth;
 pub use network::{TcpServerConfig, TcpServerHandle};
 
 pub use mitrdb_catalog::Catalog;
@@ -466,6 +467,7 @@ impl Server {
         r.read_range(offset, len)
     }
     pub fn close_session(&self, session_id: SessionId) -> Result<()> {
+        crate::scoped_auth::unbind_session(session_id);
         let session_opt = self.sessions.write().unwrap().remove(&session_id);
         if let Some(session) = session_opt
             && let Some(tid) = session.active_txn.lock().unwrap().take()
@@ -479,7 +481,19 @@ impl Server {
         Ok(())
     }
 
+    fn guard_scope(&self, session_id: Option<SessionId>, sql: &str) -> Result<()> {
+        crate::scoped_auth::check_session_for_sql(session_id, sql).map_err(Error::TransactionError)
+    }
+
+    pub fn load_token_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
+        let store =
+            crate::scoped_auth::load_token_file(path.as_ref()).map_err(Error::TransactionError)?;
+        crate::scoped_auth::install_auth_store(store);
+        Ok(())
+    }
+
     pub fn execute_sql(&self, sql: &str) -> Result<ExecutionResult> {
+        self.guard_scope(None, sql)?;
         GLOBAL_METRICS.record_query();
         let plan = self.query_engine.parse_and_plan(sql)?;
         self.guard_raw_dml(&plan)?;
@@ -504,6 +518,7 @@ impl Server {
         sql: &str,
         params: &[mitrdb_query::Value],
     ) -> Result<ExecutionResult> {
+        self.guard_scope(None, sql)?;
         GLOBAL_METRICS.record_query();
         let plan = self.query_engine.parse_and_plan_params(sql, params)?;
         self.guard_raw_dml(&plan)?;
@@ -521,6 +536,7 @@ impl Server {
     }
 
     pub fn execute_in_session(&self, session_id: SessionId, sql: &str) -> Result<ExecutionResult> {
+        self.guard_scope(Some(session_id), sql)?;
         GLOBAL_METRICS.record_query();
         let plan = self.query_engine.parse_and_plan(sql)?;
         self.guard_raw_dml(&plan)?;
@@ -543,6 +559,7 @@ impl Server {
         sql: &str,
         params: &[mitrdb_query::Value],
     ) -> Result<ExecutionResult> {
+        self.guard_scope(Some(session_id), sql)?;
         GLOBAL_METRICS.record_query();
         let plan = self.query_engine.parse_and_plan_params(sql, params)?;
         self.guard_raw_dml(&plan)?;

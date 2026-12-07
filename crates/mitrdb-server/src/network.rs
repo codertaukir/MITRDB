@@ -494,7 +494,8 @@ fn serve_stream<S: Read + Write>(
         config.max_frame_bytes,
     )?;
 
-    if let Some(expected_token) = config.auth_token.as_deref() {
+    let mut pending_token: Option<std::sync::Arc<crate::scoped_auth::ScopedToken>> = None;
+    if crate::scoped_auth::is_auth_enabled() || config.auth_token.is_some() {
         if auth_is_rate_limited(auth_failures, peer_ip, Instant::now()) {
             let _ = write_frame(
                 stream,
@@ -512,30 +513,36 @@ fn serve_stream<S: Read + Write>(
             Some(frame) => frame,
             None => return Ok(()),
         };
-        let supplied = std::str::from_utf8(&auth_frame)
-            .ok()
-            .and_then(|frame| frame.strip_prefix("AUTH "));
-        let authenticated = supplied
-            .map(|token| constant_time_eq(token.as_bytes(), expected_token.as_bytes()))
-            .unwrap_or(false);
-        if !authenticated {
-            record_auth_failure(auth_failures, peer_ip, Instant::now());
-            let _ = write_frame(
-                stream,
-                br#"{"status":"error","code":"AUTH_FAILED","error":"authentication failed"}"#,
-                config.max_frame_bytes,
-            );
-            return Ok(());
+        let frame_str = String::from_utf8_lossy(&auth_frame).to_string();
+        match crate::scoped_auth::authenticate_legacy_frame(
+            &frame_str,
+            config.auth_token.as_ref().map(|v| v.as_str()),
+        ) {
+            Some(tok) => {
+                clear_auth_failures(auth_failures, peer_ip);
+                pending_token = Some(tok);
+                write_frame(
+                    stream,
+                    br#"{"status":"ok","authenticated":true}"#,
+                    config.max_frame_bytes,
+                )?;
+            }
+            None => {
+                record_auth_failure(auth_failures, peer_ip, Instant::now());
+                let _ = write_frame(
+                    stream,
+                    br#"{"status":"error","code":"AUTH_FAILED","error":"authentication failed"}"#,
+                    config.max_frame_bytes,
+                );
+                return Ok(());
+            }
         }
-        clear_auth_failures(auth_failures, peer_ip);
-        write_frame(
-            stream,
-            br#"{"status":"ok","authenticated":true}"#,
-            config.max_frame_bytes,
-        )?;
     }
 
     let session_id = server.create_session();
+    if let Some(tok) = pending_token {
+        crate::scoped_auth::bind_session(session_id, &tok);
+    }
     let mut uploading = false;
     let mut upload_started: Option<Instant> = None;
     let mut upload_last: Option<Instant> = None;
@@ -911,16 +918,7 @@ fn clear_auth_failures(state: &AuthFailureMap, ip: IpAddr) {
     }
 }
 
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    let max_len = left.len().max(right.len());
-    for index in 0..max_len {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
-}
+pub(crate) use crate::scoped_auth::constant_time_eq;
 
 /// Per-call limits that stop slow-loris clients from holding a worker thread forever.
 #[derive(Clone, Copy)]
