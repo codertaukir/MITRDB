@@ -125,7 +125,16 @@ async fn run_tokio_server(
                 let _ = e;
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                // Idle tick (old blocking accept-loop parity): poisoned commits
+                // resolve only when disk heals + no new statement arrives.
+                // Blocking WAL work goes to blocking pool, accept loop yields.
+                if server.txn_manager().poisoned_commit_count() > 0 {
+                    let srv = server.clone();
+                    let _ = tokio::task::spawn_blocking(move || srv.resolve_poisoned()).await;
+                }
+                continue;
+            }
         };
         let _ = stream.set_nodelay(true);
         let permit = match sem.clone().acquire_owned().await {
