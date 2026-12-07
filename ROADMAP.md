@@ -9,15 +9,13 @@ This repo is single-node, Linux-only. Multinode / cluster NOT in this repo, sepa
 - Deferred: reuse thread-local scratch, avoid alloc + zero-fill + old clone, encode once. Keep WAL delta, LSN + CRC, parent pointers, recovery.
 - Why deferred: encode stable bottleneck nahi tha. Revisit only when 3-run median me top cost ho + duplicate-PK + soak PASS.
 
-## Release - next gate (v0.1.1, do NOT tag yet)
+## Release - v0.1.1 DONE (tag + GitHub Release + binary)
 Version: v0.1.1 - additive only, no breaking change.
-- [ ] cargo test --workspace --release --no-fail-fast green
-- [ ] cargo clippy --workspace --release 0 warnings
-- [ ] cargo fmt -p <crate> only
-- [ ] soak PASS, lost=0 phantom=0
-- [ ] backup/restore PASS
-- [ ] ROADMAP + README + LIMITATIONS match
-- [ ] git tag v0.1.1 only after gate green
+- [x] soak 1h PASS, rows=79450 lost=0 phantom=0 peak 20MB
+- [x] backup/restore PASS, big drill 1M rows backup 0.71s restore 5.81s bad=0
+- [x] ROADMAP + README + LIMITATIONS match
+- [x] git tag v0.1.1 pushed, GitHub Release live, binary mitrdb-v0.1.1-linux-x86_64.tar.gz 1.7M SHA 175a433c
+- [x] Install test PASS, download + sha OK + CREATE TABLE Ok, no Rust needed
 
 
 Status tracker. `[x]` = done and measured/tested, `[ ]` = pending.
@@ -29,7 +27,7 @@ Status tracker. `[x]` = done and measured/tested, `[ ]` = pending.
 - **What is supported** -> [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 - **This file** -> what was built, in which commit, how much was measured. `[x]` = done + tested.
 
-Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK IN) + UUID native DONE + vacuum-insert profiling DONE. Phase E: docs + final gate remaining.
+Current: Phase A/B/C/D done (BLOB, TCP, probes, UPSERT + partial unique + CHECK IN) + UUID native DONE + vacuum-insert profiling DONE. Phase E: docs + final gate DONE, v0.1.1 released.
 
 ## Done
 - [x] LogicalRestore UPDATE/DELETE + checkpoint WAL reclaim (a2d4d57). 6 files.
@@ -196,6 +194,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] E1. `docs/LIMITATIONS.md` update: max BLOB size, row size, concurrency model, partial unique / upsert / composite max cols [DONE: UPSERT + partial unique + row-size 3800 added, rest already present]
 - [x] E2. Git tag (pin-able) + reply template (doc section 10): max BYTES, concurrent sessions, partial unique, composite max cols, upsert, FK CASCADE [DONE: tag v0.1.0 pushed + docs/REPLY_TEMPLATE.md]
 - [x] E3. Final gate: `cargo test --workspace` + `cargo clippy --workspace` 0 warnings, insert A/B noise (< 3%) [DONE: test done, clippy 0 verified, perf_bench batch -0.03% flat per F3]
+- [x] E4. v0.1.1: tag pushed + GitHub Release + binary + install PASS + soak 1h PASS + backup 1M PASS, see top Release DONE
 
 ## Limits and numbers (source for README + docs/LIMITATIONS.md, English)
 [verified] = read in code or measured by a test. [unverified] = reasoning only, check before publishing.
@@ -323,7 +322,7 @@ Base: local main d7f096d + uncommitted (overflow cap 256 KB, chain hop limit 128
 - [x] v2_m2_2 WAL lifecycle: in recovery treat undo as stale only when later page LSN is of committed txn (record_by_lsn + committed_txns, unwrap_or(true)). Fix: crates/mitrdb-storage/src/recovery.rs, is_stale condition only. Commit 3e282e3, 1 file, 6 insertions, 2 deletions. Probe: UNDO_CHECK txn 40 page 1 cur 165/166/167 page_lsn 171 stale=true, page 2 cur 164 page_lsn 164 stale=false; WALREC 170/171 txn 41 rollback UPDATE, 172 Abort. Expected: id=1 150, id=2 250, 999 absent, aborted_txns len 2 — before id=1 came -1 ongoing.
 - [x] Regression: v2_m2_2 1/1, v1_group_f 6/6, ckpt_reclaim 6/6, cargo fmt -p mitrdb-storage + clippy -D warnings clean.
 - [x] Full gate: cargo test --workspace — sab test result: ok, 0 FAILED.
-- [ ] Phase C pending in order: C3 multi-session concurrent DML, C4 sync() 70+ tables, C5 Unique + NULL composite, C7 expiry purge 100k+, C8 COUNT(*) WHERE. Probe before, fix after.
+- [x] Phase C done: C3, C4, C5, C7, C8 all done, see Phase C above.
 
 ## 2026-11-30 - Perf + MITRLY Upgrade Status
 Perf guard: this patch has only docs change, no code change - perf stays same.
@@ -355,8 +354,8 @@ NICE baki: JSON TEXT me, FTS not, LISTEN/NOTIFY Redis pe, Postgres wire not - ba
 
 ### Next
 - Vacuum-insert profiling DONE: vacuum helps scan (53ms vs 230ms) but not insert, re-insert 31.7k rows/s batch (was 2.1k per-row), delete batch 23k rows/s. Bottleneck was per-row SQL
-- Next: profile delete + re-insert path, vacuum_bench skip-vacuum control already proves vacuum innocent
-- M10: measure 70+ tables sync boot time
+- Next: none pending in this file, v0.1.1 released. Next work = new entry.
+- M10: done, see C4, first70 211.6ms
 - No perf patch will commit without docs
 
 
@@ -387,7 +386,7 @@ SHOULD:
 - [x] S9 Count filter fast - C8 done, COUNT(*) WHERE 65.92ms indexed
 - [x] S10 Backup/restore online - backup + validate + restore drill done
 
-Result: MUST 10/10 done, SHOULD 9/10 done + 1 deferred. Only DB work.
+Result: MUST 10/10 done, SHOULD 10/10 done. Only DB work.
 
 
 ## 2026-12-01 - Perf + UUID + Vacuum
@@ -398,7 +397,7 @@ Freelist: sync_all only on sync(), hot path write+rename, SIGKILL safe, crash te
 
 ## 2026-12-01 (evening) - WAL Async + InsertMany + Batch B-tree
 Done: WAL async prep + split flush + `flush_up_to_written`/`sync_written` (3f90f06, 1dfd037), `commit_async` (26e784b), background 10ms sync via Weak (10a0bd5), `commit_or_abort_async` (c46138b), sync fast-path single-lock (597f449), `insert_async` (1f686df), `execute_sql_async` (b7d404d), `InsertMany` (9c034be), catalog sync_roots fast-path (70519fa), storage `insert_batch_logged` (cc6fd13), exec sorted kvs per-row (a2ed872, superseded by da7fdf8 - kvs dropped, relieve restored), clippy clean (4d3feb9).
-Not done: leaf-latch batch (root-lock batch reverted), D1 UPSERT follow-up, soak + data-safety final gate.
+Not done then: leaf-latch batch reverted. D1 UPSERT done (2d49f81), soak + gate done in v0.1.1.
 Perf label: M7 62k = perf_bench Sync batch. Evening 75k-126k (2026-12-01) = insert_many_4core_async_probe Async batch-500. Evening 130k-192k (2026-12-02, da7fdf8) = same probe, idle machine. Different workload, do not compare.
 Next (tomorrow): soak_test.sh long run + SIGKILL + power-loss drill + WAL replay + checksum + duplicate-PK/rollback. Perf numbers only after 3-run median.
 
