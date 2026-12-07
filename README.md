@@ -287,6 +287,22 @@ Payment: db.table("messages").insert_many_owned(rows2)
 
 Takes Vec by value, row len + FK/CHECK check karke InsertMany chalata hai. Engine generic hai.
 
+### Verification / release gate (v0.1.1, kaise check kare)
+
+Test: cargo test --workspace --release
+Clippy: cargo clippy --workspace --release (0 warnings)
+Fmt: cargo fmt -p <crate> --check (sirf changed crate, poora repo nahi)
+Audit: cargo audit (exit 0, no vuln)
+
+Soak 1h: SOAK_DURATION_SECS=3600 VACUUM_SECS=60 nohup ./scripts/soak_test.sh > ~/soak_1h_vacuum.log 2>&1 &
+Check: tail -f ~/soak_1h_vacuum.log ; ps aux | grep soak ; du -sh /var/tmp/mitrdb_psoak.*
+Default soak 6h hai (21600s), gate ke liye 1h kaafi hai.
+
+Backup big drill: cargo run --release -p mitrdb-server --example backup_big_drill /tmp/mitrdb_bigdrill
+Restore drill: cargo run --release -p mitrdb-server --example restore_drill <backup_dir> <dest_dir> (angle bracket mat likhna, asli path likhna, backup dir pehle bana hua hona chahiye)
+
+v0.1.1 results: test PASS, clippy 0 warnings, audit exit 0, soak 1h PASS rows=79450 lost=0 phantom=0 peak 20MB, big drill 1M rows backup 0.71s restore 5.81s bad=0
+
 ## Benchmarks
 
 All numbers below are `perf_bench` Sync workload. Async `insert_many` numbers are different, see 2026-12-01 evening section. Compare only on same disk.
