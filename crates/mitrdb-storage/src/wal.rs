@@ -21,7 +21,7 @@ const LOG_RECORD_CLR_HEADER: usize = LOG_RECORD_BASE_HEADER + 8;
 const PENDING_ARENA_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Above this capacity an emptied arena is shrunk back (a bulk statement can grow it to tens of MB).
 const ARENA_SHRINK_MIN_CAPACITY: usize = 4 * 1024 * 1024;
-/// Default max adaptive group-commit linger window (2 ms).
+/// Default max adaptive group-commit linger window (200 us).
 const DEFAULT_GROUP_COMMIT_LINGER_MICROS: u64 = 200;
 /// Default max commit records coalesced before flushing immediately without waiting.
 const DEFAULT_GROUP_COMMIT_MAX_BATCH: usize = 64;
