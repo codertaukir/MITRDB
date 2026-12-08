@@ -28,7 +28,7 @@ use crate::buffer_pool::BufferPoolManager;
 use crate::page::{
     PAGE_FLAG_FREE, PAGE_TYPE_BTREE_INTERNAL, PAGE_TYPE_BTREE_LEAF, PAGE_TYPE_RAW, Page,
 };
-use crate::wal::{LogRecord, WalManager};
+use crate::wal::{LogRecord, UpdateLogicalArgs, WalManager};
 use mitrdb_observe::GLOBAL_METRICS;
 
 static NEXT_TREE_ID: AtomicU64 = AtomicU64::new(1);
@@ -894,10 +894,18 @@ impl BPlusTree {
                         redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len]
                             .copy_from_slice(value);
                         let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
-                        let mut recs = [
-                            LogRecord::new_update(0, txn_id, *prev_lsn, pid, offset, redo, undo),
-                            LogRecord::new_logical(0, txn_id, INVALID_LSN, pid, key.to_vec()),
-                        ];
+                        let mut recs = [LogRecord::new_update_logical(UpdateLogicalArgs {
+                            lsn: 0,
+                            txn_id,
+                            prev_lsn: *prev_lsn,
+                            page_id: pid,
+                            offset,
+                            physical_redo: redo,
+                            physical_undo: undo,
+                            key: key.to_vec(),
+                            logical_kind: 0,
+                            logical_undo: Vec::new(),
+                        })];
                         let app_res = wal.append_records_batch(&mut recs);
                         LEAF_WAL_SCRATCH.with(|s| {
                             let mut s = s.borrow_mut();
@@ -947,13 +955,32 @@ impl BPlusTree {
                                 0, txn_id, prev, pid, offset, redo, undo,
                             ));
                         }
-                        recs.push(LogRecord::new_logical(
-                            0,
-                            txn_id,
-                            INVALID_LSN,
-                            pid,
-                            key.to_vec(),
-                        ));
+                        if let Some(last) = recs.pop() {
+                            let last_pid = last.page_id;
+                            let last_off = last.offset;
+                            let last_redo = last.redo_data;
+                            let last_undo = last.undo_data;
+                            recs.push(LogRecord::new_update_logical(UpdateLogicalArgs {
+                                lsn: 0,
+                                txn_id,
+                                prev_lsn: INVALID_LSN,
+                                page_id: last_pid,
+                                offset: last_off,
+                                physical_redo: last_redo,
+                                physical_undo: last_undo,
+                                key: key.to_vec(),
+                                logical_kind: 0,
+                                logical_undo: Vec::new(),
+                            }));
+                        } else {
+                            recs.push(LogRecord::new_logical(
+                                0,
+                                txn_id,
+                                INVALID_LSN,
+                                pid,
+                                key.to_vec(),
+                            ));
+                        }
                         match wal.append_records_batch(&mut recs) {
                             Ok(lsn) => {
                                 *prev_lsn = lsn;
@@ -1005,16 +1032,18 @@ impl BPlusTree {
                             redo_cnt,
                             undo_cnt,
                         ),
-                        LogRecord::new_update(
-                            0,
+                        LogRecord::new_update_logical(UpdateLogicalArgs {
+                            lsn: 0,
                             txn_id,
-                            INVALID_LSN,
-                            pid,
-                            (PAGE_HEADER_SIZE + ipos) as u16,
-                            redo_tail,
-                            undo_tail,
-                        ),
-                        LogRecord::new_logical(0, txn_id, INVALID_LSN, pid, key.to_vec()),
+                            prev_lsn: INVALID_LSN,
+                            page_id: pid,
+                            offset: (PAGE_HEADER_SIZE + ipos) as u16,
+                            physical_redo: redo_tail,
+                            physical_undo: undo_tail,
+                            key: key.to_vec(),
+                            logical_kind: 0,
+                            logical_undo: Vec::new(),
+                        }),
                     ];
                     let batch_res = wal.append_records_batch(&mut recs);
                     LEAF_WAL_SCRATCH.with(|s| {

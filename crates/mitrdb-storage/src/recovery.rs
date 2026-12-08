@@ -124,7 +124,7 @@ impl RecoveryManager {
                         },
                     );
                 }
-                LogRecordType::Update => {
+                LogRecordType::Update | LogRecordType::UpdateLogical => {
                     active_txns.insert(
                         r.txn_id,
                         ActiveTxnEntry {
@@ -181,11 +181,17 @@ impl RecoveryManager {
         // First full-page-image record per page. Used to rebuild torn pages from a blank page.
         let mut first_full_lsn: HashMap<PageId, Lsn> = HashMap::new();
         for r in &records {
-            if (r.record_type == LogRecordType::Update || r.record_type == LogRecordType::Clr)
+            let eff_first = if r.record_type == LogRecordType::UpdateLogical {
+                r.split_update_logical()?.1.first().copied()
+            } else {
+                r.redo_data.first().copied()
+            };
+            if (r.record_type == LogRecordType::Update
+                || r.record_type == LogRecordType::Clr
+                || r.record_type == LogRecordType::UpdateLogical)
                 && r.offset as usize == PAGE_HEADER_SIZE
-                && !r.redo_data.is_empty()
                 && matches!(
-                    r.redo_data.first().copied(),
+                    eff_first,
                     Some(NODE_KIND_LEAF | NODE_KIND_INTERNAL | NODE_KIND_FREE | NODE_KIND_OVERFLOW)
                 )
             {
@@ -198,7 +204,8 @@ impl RecoveryManager {
             for r in &records {
                 if r.lsn >= min_rec_lsn
                     && (r.record_type == LogRecordType::Update
-                        || r.record_type == LogRecordType::Clr)
+                        || r.record_type == LogRecordType::Clr
+                        || r.record_type == LogRecordType::UpdateLogical)
                     && let Some(&rec_lsn) = dirty_pages.get(&r.page_id)
                     && r.lsn >= rec_lsn
                 {
@@ -227,8 +234,14 @@ impl RecoveryManager {
                     self.bpm.unpin_page(r.page_id, false)?;
 
                     if page_lsn < r.lsn {
+                        let unpacked_redo = if r.record_type == LogRecordType::UpdateLogical {
+                            Some(r.split_update_logical()?.1)
+                        } else {
+                            None
+                        };
+                        let redo_data: &[u8] = unpacked_redo.as_deref().unwrap_or(&r.redo_data);
                         let offset = r.offset as usize;
-                        let len = r.redo_data.len();
+                        let len = redo_data.len();
                         if offset < PAGE_HEADER_SIZE || offset + len > PAGE_SIZE {
                             return Err(Error::CrashRecovery(format!(
                                 "Redo payload out of page bounds at LSN {}",
@@ -236,9 +249,9 @@ impl RecoveryManager {
                             )));
                         }
                         self.bpm.update_page_data(r.page_id, |p| {
-                            p.data[offset..offset + len].copy_from_slice(&r.redo_data);
+                            p.data[offset..offset + len].copy_from_slice(redo_data);
                             if offset == PAGE_HEADER_SIZE && len > 0 {
-                                match r.redo_data[0] {
+                                match redo_data[0] {
                                     NODE_KIND_LEAF => {
                                         p.set_page_type(PAGE_TYPE_BTREE_LEAF);
                                         p.set_flags(0);
@@ -313,9 +326,41 @@ impl RecoveryManager {
             };
 
             match rec.record_type {
-                LogRecordType::Update => {
+                LogRecordType::Update | LogRecordType::UpdateLogical => {
+                    let unpacked_ul = if rec.record_type == LogRecordType::UpdateLogical {
+                        Some(rec.split_update_logical()?)
+                    } else {
+                        None
+                    };
+                    if let Some((ul_key, _, ul_kind, ul_undo, _)) = &unpacked_ul {
+                        match *ul_kind {
+                            0 => uncommitted_leaf_keys.push((max_txn, rec.page_id, ul_key.clone())),
+                            1 => uncommitted_restore_keys.push((
+                                max_txn,
+                                rec.page_id,
+                                ul_key.clone(),
+                                ul_undo.clone(),
+                            )),
+                            2 => uncommitted_delta_restore_keys.push((
+                                max_txn,
+                                rec.page_id,
+                                ul_key.clone(),
+                                ul_undo.clone(),
+                            )),
+                            _ => {
+                                return Err(Error::CrashRecovery(format!(
+                                    "Bad logical kind {} at LSN {}",
+                                    ul_kind, cur_lsn
+                                )));
+                            }
+                        }
+                    }
+                    let (eff_redo, eff_undo): (Vec<u8>, Vec<u8>) = match &unpacked_ul {
+                        Some((_, pr, _, _, pu)) => (pr.clone(), pu.clone()),
+                        None => (rec.redo_data.clone(), rec.undo_data.clone()),
+                    };
                     let offset = rec.offset as usize;
-                    let len = rec.undo_data.len();
+                    let len = eff_undo.len();
                     if offset < PAGE_HEADER_SIZE || offset + len > PAGE_SIZE {
                         return Err(Error::CrashRecovery(format!(
                             "Undo payload out of page bounds at LSN {}",
@@ -323,11 +368,11 @@ impl RecoveryManager {
                         )));
                     }
 
-                    let mut undo_payload = rec.undo_data.clone();
+                    let mut undo_payload = eff_undo.clone();
                     let is_full_btree_payload = offset == PAGE_HEADER_SIZE
                         && len > 0
                         && matches!(
-                            rec.redo_data.first().copied(),
+                            eff_redo.first().copied(),
                             Some(
                                 NODE_KIND_LEAF
                                     | NODE_KIND_INTERNAL
@@ -391,11 +436,11 @@ impl RecoveryManager {
                                         p.set_flags(0);
                                     }
                                     NODE_KIND_FREE => {
-                                        let kind = rec.redo_data.first().copied();
+                                        let kind = eff_redo.first().copied();
                                         if offset == PAGE_HEADER_SIZE
                                             && kind == Some(NODE_KIND_OVERFLOW)
                                         {
-                                            let mut redo_full = rec.redo_data.clone();
+                                            let mut redo_full = eff_redo.clone();
                                             redo_full.resize(len, 0);
                                             p.data[offset..offset + len]
                                                 .copy_from_slice(&redo_full);
@@ -411,7 +456,7 @@ impl RecoveryManager {
                                                 rec.page_id,
                                                 PAGE_TYPE_BTREE_LEAF,
                                             );
-                                            let mut redo_full = rec.redo_data.clone();
+                                            let mut redo_full = eff_redo.clone();
                                             redo_full.resize(len, 0);
                                             tmp.data[offset..offset + len]
                                                 .copy_from_slice(&redo_full);
@@ -463,7 +508,7 @@ impl RecoveryManager {
                             txn_id: max_txn,
                             page_id: rec.page_id,
                             offset,
-                            redo_data: rec.redo_data.clone(),
+                            redo_data: eff_redo.clone(),
                             undo_data: undo_payload,
                         });
                     }
@@ -610,7 +655,10 @@ impl RecoveryManager {
                 continue;
             }
             match r.record_type {
-                LogRecordType::Begin | LogRecordType::Update | LogRecordType::Logical => {
+                LogRecordType::Begin
+                | LogRecordType::Update
+                | LogRecordType::Logical
+                | LogRecordType::UpdateLogical => {
                     entry_opt = Some(ActiveTxnEntry {
                         last_lsn: r.lsn,
                         undo_next_lsn: r.lsn,
@@ -659,9 +707,18 @@ impl RecoveryManager {
                     undone_count += 1;
                     entry.undo_next_lsn = rec.prev_lsn;
                 }
-                LogRecordType::Update => {
+                LogRecordType::Update | LogRecordType::UpdateLogical => {
+                    let unpacked_ul = if rec.record_type == LogRecordType::UpdateLogical {
+                        Some(rec.split_update_logical()?)
+                    } else {
+                        None
+                    };
+                    let (eff_redo, eff_undo): (Vec<u8>, Vec<u8>) = match &unpacked_ul {
+                        Some((_, pr, _, _, pu)) => (pr.clone(), pu.clone()),
+                        None => (rec.redo_data.clone(), rec.undo_data.clone()),
+                    };
                     let offset = rec.offset as usize;
-                    let len = rec.undo_data.len();
+                    let len = eff_undo.len();
                     if offset < PAGE_HEADER_SIZE || offset + len > PAGE_SIZE {
                         return Err(Error::CrashRecovery(format!(
                             "Undo payload out of page bounds at LSN {}",
@@ -669,11 +726,11 @@ impl RecoveryManager {
                         )));
                     }
 
-                    let mut undo_payload = rec.undo_data.clone();
+                    let mut undo_payload = eff_undo.clone();
                     let is_full_btree_payload = offset == PAGE_HEADER_SIZE
                         && len > 0
                         && matches!(
-                            rec.redo_data.first().copied(),
+                            eff_redo.first().copied(),
                             Some(
                                 NODE_KIND_LEAF
                                     | NODE_KIND_INTERNAL

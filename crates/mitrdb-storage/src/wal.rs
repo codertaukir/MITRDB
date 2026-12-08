@@ -156,6 +156,7 @@ pub enum LogRecordType {
     Clr = 5,
     Checkpoint = 6,
     Logical = 7,
+    UpdateLogical = 8,
 }
 
 impl LogRecordType {
@@ -168,6 +169,7 @@ impl LogRecordType {
             5 => Ok(LogRecordType::Clr),
             6 => Ok(LogRecordType::Checkpoint),
             7 => Ok(LogRecordType::Logical),
+            8 => Ok(LogRecordType::UpdateLogical),
             _ => Err(Error::WalCorrupted(format!(
                 "Unknown log record type: {}",
                 val
@@ -187,6 +189,24 @@ pub struct LogRecord {
     pub undo_next_lsn: Lsn,
     pub redo_data: Vec<u8>,
     pub undo_data: Vec<u8>,
+}
+
+/// (key, physical_redo, logical_kind, logical_undo, physical_undo) for a coalesced record.
+pub type UpdateLogicalParts = (Vec<u8>, Vec<u8>, u8, Vec<u8>, Vec<u8>);
+
+/// Args for new_update_logical — 10 fields ek struct me taaki clippy too_many_arguments na aaye.
+#[derive(Debug)]
+pub struct UpdateLogicalArgs {
+    pub lsn: Lsn,
+    pub txn_id: TxnId,
+    pub prev_lsn: Lsn,
+    pub page_id: PageId,
+    pub offset: u16,
+    pub physical_redo: Vec<u8>,
+    pub physical_undo: Vec<u8>,
+    pub key: Vec<u8>,
+    pub logical_kind: u8,
+    pub logical_undo: Vec<u8>,
 }
 
 impl LogRecord {
@@ -289,6 +309,95 @@ impl LogRecord {
             redo_data: key,
             undo_data: delta,
         }
+    }
+
+    /// Coalesced Update + Logical: one header for both.
+    /// redo = [key_len:u16][key][physical_redo]
+    /// undo = [logical_kind:u8][logical_undo_len:u16][logical_undo][physical_undo]
+    /// logical_kind: 0=plain, 1=restore, 2=restore_delta.
+    pub fn new_update_logical(args: UpdateLogicalArgs) -> Self {
+        let UpdateLogicalArgs {
+            lsn,
+            txn_id,
+            prev_lsn,
+            page_id,
+            offset,
+            physical_redo,
+            physical_undo,
+            key,
+            logical_kind,
+            logical_undo,
+        } = args;
+        let mut redo = Vec::with_capacity(2 + key.len() + physical_redo.len());
+        redo.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        redo.extend_from_slice(&key);
+        redo.extend_from_slice(&physical_redo);
+        let mut undo = Vec::with_capacity(3 + logical_undo.len() + physical_undo.len());
+        undo.push(logical_kind);
+        undo.extend_from_slice(&(logical_undo.len() as u16).to_le_bytes());
+        undo.extend_from_slice(&logical_undo);
+        undo.extend_from_slice(&physical_undo);
+        LogRecord {
+            lsn,
+            prev_lsn,
+            txn_id,
+            record_type: LogRecordType::UpdateLogical,
+            page_id,
+            offset,
+            undo_next_lsn: INVALID_LSN,
+            redo_data: redo,
+            undo_data: undo,
+        }
+    }
+
+    /// Returns (key, physical_redo, logical_kind, logical_undo, physical_undo).
+    pub fn split_update_logical(&self) -> Result<UpdateLogicalParts> {
+        if self.record_type != LogRecordType::UpdateLogical {
+            return Err(Error::WalCorrupted(
+                "split_update_logical on non-UpdateLogical record".to_string(),
+            ));
+        }
+        if self.redo_data.len() < 2 {
+            return Err(Error::WalCorrupted(
+                "UpdateLogical redo too short".to_string(),
+            ));
+        }
+        let key_len = u16::from_le_bytes(self.redo_data[0..2].try_into().unwrap()) as usize;
+        if 2 + key_len > self.redo_data.len() {
+            return Err(Error::WalCorrupted(
+                "UpdateLogical key out of bounds".to_string(),
+            ));
+        }
+        let key = self.redo_data[2..2 + key_len].to_vec();
+        let physical_redo = self.redo_data[2 + key_len..].to_vec();
+        if self.undo_data.len() < 3 {
+            return Err(Error::WalCorrupted(
+                "UpdateLogical undo too short".to_string(),
+            ));
+        }
+        let logical_kind = self.undo_data[0];
+        if logical_kind > 2 {
+            return Err(Error::WalCorrupted(format!(
+                "UpdateLogical bad logical kind {}",
+                logical_kind
+            )));
+        }
+        let logical_undo_len =
+            u16::from_le_bytes(self.undo_data[1..3].try_into().unwrap()) as usize;
+        if 3 + logical_undo_len > self.undo_data.len() {
+            return Err(Error::WalCorrupted(
+                "UpdateLogical logical undo out of bounds".to_string(),
+            ));
+        }
+        let logical_undo = self.undo_data[3..3 + logical_undo_len].to_vec();
+        let physical_undo = self.undo_data[3 + logical_undo_len..].to_vec();
+        Ok((
+            key,
+            physical_redo,
+            logical_kind,
+            logical_undo,
+            physical_undo,
+        ))
     }
 
     pub fn new_commit(lsn: Lsn, txn_id: TxnId, prev_lsn: Lsn) -> Self {
@@ -676,7 +785,10 @@ impl WalInner {
                         );
                     }
                 }
-                LogRecordType::Update | LogRecordType::Clr | LogRecordType::Logical => {
+                LogRecordType::Update
+                | LogRecordType::Clr
+                | LogRecordType::Logical
+                | LogRecordType::UpdateLogical => {
                     if let Some(entry) = self.txn_trackers.get_mut(&record.txn_id) {
                         entry.last_lsn = record.lsn;
                     } else {
@@ -1461,8 +1573,18 @@ impl WalManager {
             let next_lsn = assigned_lsn
                 .checked_add(1)
                 .ok_or_else(|| Error::WalCorrupted("LSN overflow".to_string()))?;
-            if record.prev_lsn == INVALID_LSN && last_lsn != INVALID_LSN {
-                record.prev_lsn = last_lsn;
+            if record.prev_lsn == INVALID_LSN {
+                if last_lsn != INVALID_LSN {
+                    record.prev_lsn = last_lsn;
+                } else if record.txn_id != 0 && record.record_type != LogRecordType::Begin {
+                    // Single-range batch: caller ne INVALID diya, txn ka last_lsn tracker se lo.
+                    // Extra I/O nahi, sirf hashmap lookup, sirf INVALID case me.
+                    if let Some(e) = inner.txn_trackers.get(&record.txn_id) {
+                        if e.last_lsn != INVALID_LSN {
+                            record.prev_lsn = e.last_lsn;
+                        }
+                    }
+                }
             }
             record.lsn = assigned_lsn;
             let rec_len = record.serialized_size() as u64;
@@ -1525,7 +1647,10 @@ impl WalManager {
             if record.txn_id != 0
                 && matches!(
                     record.record_type,
-                    LogRecordType::Begin | LogRecordType::Update | LogRecordType::Clr
+                    LogRecordType::Begin
+                        | LogRecordType::Update
+                        | LogRecordType::Clr
+                        | LogRecordType::UpdateLogical
                 )
             {
                 if let Some((prev_tid, _)) = last_tracked_update
@@ -1613,6 +1738,16 @@ impl WalManager {
         });
 
         let mut inner = self.inner.lock();
+        if record.prev_lsn == INVALID_LSN
+            && record.txn_id != 0
+            && record.record_type != LogRecordType::Begin
+        {
+            if let Some(e) = inner.txn_trackers.get(&record.txn_id) {
+                if e.last_lsn != INVALID_LSN {
+                    record.prev_lsn = e.last_lsn;
+                }
+            }
+        }
         let assigned_lsn = inner.next_lsn;
         let next_lsn = assigned_lsn
             .checked_add(1)
@@ -1679,6 +1814,9 @@ impl WalManager {
             let mut scratch = cell.borrow_mut();
             let total_len = scratch.len();
             scratch[4..12].copy_from_slice(&assigned_lsn.to_le_bytes());
+            // prev_lsn fill lock ke baad hua, serialize pehle hua tha — isliye scratch me bhi patch karo.
+            // Layout: LSN 4..12, prev_lsn 12..20 (Clr + normal dono me same).
+            scratch[12..20].copy_from_slice(&record.prev_lsn.to_le_bytes());
             let crc = crc32c::checksum(&scratch[..total_len - 4]);
             scratch[total_len - 4..total_len].copy_from_slice(&crc.to_le_bytes());
             inner.pending_bytes.extend_from_slice(&scratch);
