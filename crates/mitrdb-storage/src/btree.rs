@@ -869,129 +869,55 @@ impl BPlusTree {
             {
                 let needs_fpi =
                     cur_ptype != PAGE_TYPE_BTREE_LEAF || wal.needs_full_page_image(cur_lsn);
-                if needs_fpi || new_payload_len <= 1024 {
-                    if needs_fpi {
-                        let (wal_start, wal_end) = (0usize, max_body);
-                        let (mut undo, mut redo) = LEAF_WAL_SCRATCH.with(|s| {
-                            let mut s = s.borrow_mut();
-                            (std::mem::take(&mut s.b0), std::mem::take(&mut s.b1))
-                        });
-                        undo.clear();
-                        undo.extend_from_slice(&buf[wal_start..wal_end]);
-                        redo.clear();
-                        redo.extend_from_slice(&undo);
-                        let rel_cnt = 16 - wal_start;
-                        redo[rel_cnt..rel_cnt + 2]
-                            .copy_from_slice(&(new_key_cnt as u16).to_le_bytes());
-                        let rel_ipos = ipos - wal_start;
-                        let rel_old_end = old_payload_len - wal_start;
-                        redo.copy_within(rel_ipos..rel_old_end, rel_ipos + new_entry_len);
-                        redo[rel_ipos..rel_ipos + 2]
-                            .copy_from_slice(&(key.len() as u16).to_le_bytes());
-                        redo[rel_ipos + 2..rel_ipos + 4]
-                            .copy_from_slice(&(value.len() as u16).to_le_bytes());
-                        redo[rel_ipos + 4..rel_ipos + 4 + key.len()].copy_from_slice(key);
-                        redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len]
-                            .copy_from_slice(value);
-                        let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
-                        let mut recs = [LogRecord::new_update_logical(UpdateLogicalArgs {
-                            lsn: 0,
-                            txn_id,
-                            prev_lsn: *prev_lsn,
-                            page_id: pid,
-                            offset,
-                            physical_redo: redo,
-                            physical_undo: undo,
-                            key: key.to_vec(),
-                            logical_kind: 0,
-                            logical_undo: Vec::new(),
-                        })];
-                        let app_res = wal.append_records_batch(&mut recs);
-                        LEAF_WAL_SCRATCH.with(|s| {
-                            let mut s = s.borrow_mut();
-                            s.b0 = std::mem::take(&mut recs[0].undo_data);
-                            s.b1 = std::mem::take(&mut recs[0].redo_data);
-                        });
-                        logical_done = true;
-                        match app_res {
-                            Ok(lsn) => {
-                                *prev_lsn = lsn;
-                                new_lsn = Some(lsn);
-                            }
-                            Err(e) => {
-                                wal_err = Some(e);
-                                return Ok(());
-                            }
+                if needs_fpi {
+                    let (wal_start, wal_end) = (0usize, max_body);
+                    let (mut undo, mut redo) = LEAF_WAL_SCRATCH.with(|s| {
+                        let mut s = s.borrow_mut();
+                        (std::mem::take(&mut s.b0), std::mem::take(&mut s.b1))
+                    });
+                    undo.clear();
+                    undo.extend_from_slice(&buf[wal_start..wal_end]);
+                    redo.clear();
+                    redo.extend_from_slice(&undo);
+                    let rel_cnt = 16 - wal_start;
+                    redo[rel_cnt..rel_cnt + 2].copy_from_slice(&(new_key_cnt as u16).to_le_bytes());
+                    let rel_ipos = ipos - wal_start;
+                    let rel_old_end = old_payload_len - wal_start;
+                    redo.copy_within(rel_ipos..rel_old_end, rel_ipos + new_entry_len);
+                    redo[rel_ipos..rel_ipos + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+                    redo[rel_ipos + 2..rel_ipos + 4]
+                        .copy_from_slice(&(value.len() as u16).to_le_bytes());
+                    redo[rel_ipos + 4..rel_ipos + 4 + key.len()].copy_from_slice(key);
+                    redo[rel_ipos + 4 + key.len()..rel_ipos + new_entry_len].copy_from_slice(value);
+                    let offset = (PAGE_HEADER_SIZE + wal_start) as u16;
+                    let mut recs = [LogRecord::new_update_logical(UpdateLogicalArgs {
+                        lsn: 0,
+                        txn_id,
+                        prev_lsn: *prev_lsn,
+                        page_id: pid,
+                        offset,
+                        physical_redo: redo,
+                        physical_undo: undo,
+                        key: key.to_vec(),
+                        logical_kind: 0,
+                        logical_undo: Vec::new(),
+                    })];
+                    let app_res = wal.append_records_batch(&mut recs);
+                    LEAF_WAL_SCRATCH.with(|s| {
+                        let mut s = s.borrow_mut();
+                        s.b0 = std::mem::take(&mut recs[0].undo_data);
+                        s.b1 = std::mem::take(&mut recs[0].redo_data);
+                    });
+                    logical_done = true;
+                    match app_res {
+                        Ok(lsn) => {
+                            *prev_lsn = lsn;
+                            new_lsn = Some(lsn);
                         }
-                    } else {
-                        let mut new_payload = Vec::with_capacity(new_payload_len);
-                        new_payload.extend_from_slice(&buf[..16]);
-                        new_payload.extend_from_slice(&(new_key_cnt as u16).to_le_bytes());
-                        new_payload.extend_from_slice(&buf[18..ipos]);
-                        new_payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
-                        new_payload.extend_from_slice(&(value.len() as u16).to_le_bytes());
-                        new_payload.extend_from_slice(key);
-                        new_payload.extend_from_slice(value);
-                        new_payload.extend_from_slice(&buf[ipos..old_payload_len]);
-                        debug_assert_eq!(new_payload.len(), new_payload_len);
-                        let ranges = Self::changed_ranges(&buf[..old_payload_len], &new_payload);
-                        let mut recs: Vec<LogRecord> = Vec::with_capacity(ranges.len() + 1);
-                        for (idx, (start, end)) in ranges.into_iter().enumerate() {
-                            let redo_end = end.min(new_payload_len);
-                            let redo = if redo_end > start {
-                                Self::padded_slice(&new_payload, start, redo_end)
-                            } else {
-                                Vec::new()
-                            };
-                            let undo_end = end.min(old_payload_len);
-                            let undo = if undo_end > start {
-                                Self::padded_slice(&buf[..old_payload_len], start, undo_end)
-                            } else {
-                                Vec::new()
-                            };
-                            let offset = (PAGE_HEADER_SIZE + start) as u16;
-                            let prev = if idx == 0 { *prev_lsn } else { INVALID_LSN };
-                            recs.push(LogRecord::new_update(
-                                0, txn_id, prev, pid, offset, redo, undo,
-                            ));
+                        Err(e) => {
+                            wal_err = Some(e);
+                            return Ok(());
                         }
-                        if let Some(last) = recs.pop() {
-                            let last_pid = last.page_id;
-                            let last_off = last.offset;
-                            let last_redo = last.redo_data;
-                            let last_undo = last.undo_data;
-                            recs.push(LogRecord::new_update_logical(UpdateLogicalArgs {
-                                lsn: 0,
-                                txn_id,
-                                prev_lsn: INVALID_LSN,
-                                page_id: last_pid,
-                                offset: last_off,
-                                physical_redo: last_redo,
-                                physical_undo: last_undo,
-                                key: key.to_vec(),
-                                logical_kind: 0,
-                                logical_undo: Vec::new(),
-                            }));
-                        } else {
-                            recs.push(LogRecord::new_logical(
-                                0,
-                                txn_id,
-                                INVALID_LSN,
-                                pid,
-                                key.to_vec(),
-                            ));
-                        }
-                        match wal.append_records_batch(&mut recs) {
-                            Ok(lsn) => {
-                                *prev_lsn = lsn;
-                                new_lsn = Some(lsn);
-                            }
-                            Err(e) => {
-                                wal_err = Some(e);
-                                return Ok(());
-                            }
-                        }
-                        logical_done = true;
                     }
                 } else {
                     // Log only the 2-byte key_cnt (16..18) and the newly shifted/inserted tail (ipos..new_payload_len)
