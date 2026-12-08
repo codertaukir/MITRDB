@@ -2129,9 +2129,6 @@ impl BPlusTree {
             let mut sim = node.clone();
             sim.keys.insert(pos, sep.clone());
             sim.children.insert(pos + 1, INVALID_PAGE_ID);
-            for &c in &node.children {
-                self.read_node(c)?;
-            }
             pages_needed += 1;
             let m = Self::choose_internal_mid(&sim);
             sep = sim.keys[m].clone();
