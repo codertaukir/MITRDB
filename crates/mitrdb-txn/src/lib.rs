@@ -133,8 +133,9 @@ pub struct LockDelta {
 struct LockManagerState {
     locks: HashMap<LockKey, LockEntry>,
     point_by_tree: HashMap<[u8; 8], BTreeMap<Vec<u8>, LockKey>>,
+    point_counts: HashMap<[u8; 8], usize>,
     ranges_by_tree: HashMap<[u8; 8], HashSet<LockKey>>,
-    by_txn: HashMap<TxnId, HashSet<LockKey>>,
+    by_txn: HashMap<TxnId, Vec<LockKey>>,
     wait_for: HashMap<TxnId, HashSet<TxnId>>,
 }
 
@@ -143,17 +144,25 @@ impl LockManagerState {
         LockManagerState {
             locks: HashMap::new(),
             point_by_tree: HashMap::new(),
+            point_counts: HashMap::new(),
             ranges_by_tree: HashMap::new(),
             by_txn: HashMap::new(),
             wait_for: HashMap::new(),
         }
     }
 
-    fn index_lock_key(&mut self, key: &LockKey) {
-        match key {
-            LockKey::Key(skey) if skey.len() >= 8 => {
-                let mut prefix = [0u8; 8];
-                prefix.copy_from_slice(&skey[..8]);
+    fn rebuild_point_index_for_tree(&mut self, prefix: [u8; 8]) {
+        let keys: Vec<LockKey> = self
+            .locks
+            .keys()
+            .filter(|k| match k {
+                LockKey::Key(skey) if skey.len() >= 8 => skey[..8] == prefix,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for key in keys {
+            if let LockKey::Key(skey) = &key {
                 let raw = skey[8..].to_vec();
                 self.point_by_tree
                     .entry(prefix)
@@ -161,13 +170,48 @@ impl LockManagerState {
                     .entry(raw)
                     .or_insert_with(|| key.clone());
             }
+        }
+    }
+
+    fn index_lock_key(&mut self, key: &LockKey) {
+        match key {
+            LockKey::Key(skey) if skey.len() >= 8 => {
+                if self.locks.contains_key(key) {
+                    return;
+                }
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&skey[..8]);
+                *self.point_counts.entry(prefix).or_default() += 1;
+                // Lazy point index: BTree only when a range lock exists for this tree.
+                // Range conflict check is the sole reader of point_by_tree.
+                if self
+                    .ranges_by_tree
+                    .get(&prefix)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    let raw = skey[8..].to_vec();
+                    self.point_by_tree
+                        .entry(prefix)
+                        .or_default()
+                        .entry(raw)
+                        .or_insert_with(|| key.clone());
+                }
+            }
             LockKey::Range { tree_prefix, .. }
             | LockKey::Gap { tree_prefix, .. }
             | LockKey::NextKey { tree_prefix, .. } => {
+                let was_empty = self
+                    .ranges_by_tree
+                    .get(tree_prefix)
+                    .map(|s| s.is_empty())
+                    .unwrap_or(true);
                 self.ranges_by_tree
                     .entry(*tree_prefix)
                     .or_default()
                     .insert(key.clone());
+                if was_empty {
+                    self.rebuild_point_index_for_tree(*tree_prefix);
+                }
             }
             _ => {}
         }
@@ -178,6 +222,12 @@ impl LockManagerState {
             LockKey::Key(skey) if skey.len() >= 8 => {
                 let mut prefix = [0u8; 8];
                 prefix.copy_from_slice(&skey[..8]);
+                if let Some(c) = self.point_counts.get_mut(&prefix) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.point_counts.remove(&prefix);
+                    }
+                }
                 if let Some(tree_map) = self.point_by_tree.get_mut(&prefix) {
                     tree_map.remove(&skey[8..]);
                     if tree_map.is_empty() {
@@ -192,6 +242,8 @@ impl LockManagerState {
                     set.remove(key);
                     if set.is_empty() {
                         self.ranges_by_tree.remove(tree_prefix);
+                        // No range left: drop point index, rebuild on next range.
+                        self.point_by_tree.remove(tree_prefix);
                     }
                 }
             }
@@ -369,9 +421,12 @@ impl LockManager {
                     .locks
                     .entry(lkey.clone())
                     .or_insert_with(LockEntry::new);
+                let prev_mode = entry.mode_for(owner);
                 entry.shared_holders.remove(&owner);
                 entry.exclusive_holder = Some(owner);
-                state.by_txn.entry(owner).or_default().insert(lkey);
+                if prev_mode.is_none() {
+                    state.by_txn.entry(owner).or_default().push(lkey);
+                }
             }
             shard.by_txn.clear();
         }
@@ -416,9 +471,12 @@ impl LockManager {
                         .locks
                         .entry(lkey.clone())
                         .or_insert_with(LockEntry::new);
+                    let prev_mode = entry.mode_for(owner);
                     entry.shared_holders.remove(&owner);
                     entry.exclusive_holder = Some(owner);
-                    state.by_txn.entry(owner).or_default().insert(lkey);
+                    if prev_mode.is_none() {
+                        state.by_txn.entry(owner).or_default().push(lkey);
+                    }
                 }
             }
         }
@@ -501,13 +559,18 @@ impl LockManager {
         {
             let book_started = profiling.then(std::time::Instant::now);
 
-            if !state.locks.contains_key(scoped_key) {
-                state
-                    .point_by_tree
-                    .entry(tree_prefix)
-                    .or_default()
-                    .entry(raw_key.to_vec())
-                    .or_insert_with(|| scoped_key.clone());
+            let is_new_global = !state.locks.contains_key(scoped_key);
+            if is_new_global {
+                *state.point_counts.entry(tree_prefix).or_default() += 1;
+                // Lazy: only index when a range lock exists for this tree.
+                if state.has_range_locks_for_tree(&tree_prefix) {
+                    state
+                        .point_by_tree
+                        .entry(tree_prefix)
+                        .or_default()
+                        .entry(raw_key.to_vec())
+                        .or_insert_with(|| scoped_key.clone());
+                }
             }
 
             let entry = state
@@ -515,13 +578,16 @@ impl LockManager {
                 .entry(scoped_key.clone())
                 .or_insert_with(LockEntry::new);
 
+            let prev_mode = entry.mode_for(txn_id);
             entry.shared_holders.remove(&txn_id);
             entry.exclusive_holder = Some(txn_id);
-            state
-                .by_txn
-                .entry(txn_id)
-                .or_default()
-                .insert(scoped_key.clone());
+            if prev_mode.is_none() {
+                state
+                    .by_txn
+                    .entry(txn_id)
+                    .or_default()
+                    .push(scoped_key.clone());
+            }
 
             if let Some(started) = book_started {
                 mitrdb_observe::record_profile_duration(
@@ -581,6 +647,14 @@ impl LockManager {
         self.active_slow_locks.fetch_add(1, Ordering::AcqRel);
         let mutex_started = profiling.then(std::time::Instant::now);
         let mut state = self.state.lock();
+        // Reserve for this batch: avoids HashMap rehash spike mid-batch.
+        // locks + by_txn both grow by up to batch size.
+        state.locks.reserve(effective_keys.len());
+        state
+            .by_txn
+            .entry(txn_id)
+            .or_default()
+            .reserve(effective_keys.len());
         // Point-only batch: sirf batch ke keys drain karo, O(batch) not O(64 shards).
         // Range batch: full drain, kyunki range kisi bhi point se takra sakta hai.
         let point_only = effective_keys.iter().all(|k| matches!(k, LockKey::Key(_)));
@@ -627,15 +701,13 @@ impl LockManager {
                 let mut changes = Vec::new();
 
                 for req_key in effective_keys {
-                    let is_new_entry = !state.locks.contains_key(&req_key);
-                    if is_new_entry {
-                        state.index_lock_key(&req_key);
-                    }
+                    state.index_lock_key(&req_key);
                     let entry = state
                         .locks
                         .entry(req_key.clone())
                         .or_insert_with(LockEntry::new);
                     let prev_mode = entry.mode_for(txn_id);
+                    let needs_push = prev_mode.is_none();
 
                     match mode {
                         LockMode::Shared => {
@@ -653,7 +725,9 @@ impl LockManager {
                     if prev_mode != new_mode {
                         changes.push((req_key.clone(), prev_mode));
                     }
-                    state.by_txn.entry(txn_id).or_default().insert(req_key);
+                    if needs_push {
+                        state.by_txn.entry(txn_id).or_default().push(req_key);
+                    }
                 }
 
                 if let Some(started) = book_started {
@@ -735,7 +809,9 @@ impl LockManager {
             if prev_mode.is_none()
                 && let Some(txn_set) = state.by_txn.get_mut(&txn_id)
             {
-                txn_set.remove(&key);
+                if let Some(pos) = txn_set.iter().position(|k| k == &key) {
+                    txn_set.swap_remove(pos);
+                }
                 if txn_set.is_empty() {
                     state.by_txn.remove(&txn_id);
                 }
@@ -821,10 +897,7 @@ impl LockManager {
             }
         }
         for (k, mode) in snapshot {
-            let is_new = !state.locks.contains_key(k);
-            if is_new {
-                state.index_lock_key(k);
-            }
+            state.index_lock_key(k);
             let entry = state.locks.entry(k.clone()).or_insert_with(LockEntry::new);
             match mode {
                 LockMode::Shared => {
@@ -834,7 +907,7 @@ impl LockManager {
                     entry.exclusive_holder = Some(txn_id);
                 }
             }
-            state.by_txn.entry(txn_id).or_default().insert(k.clone());
+            state.by_txn.entry(txn_id).or_default().push(k.clone());
         }
         drop(state);
         self.cv.notify_all();
@@ -897,10 +970,7 @@ impl LockManager {
             }
         }
         let state = self.state.lock();
-        state
-            .point_by_tree
-            .get(prefix)
-            .is_some_and(|m| !m.is_empty())
+        state.point_counts.get(prefix).is_some_and(|c| *c > 0)
             || state
                 .ranges_by_tree
                 .get(prefix)
